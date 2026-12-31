@@ -56,7 +56,10 @@ class FlowConfigurationTests(unittest.IsolatedAsyncioTestCase):
     async def client_response(self):
         async def validate(token):
             return "apple-tv" if token == "paired-token" else None
-        self.hass.data[CORE.DOMAIN][CORE.PAIRING_MANAGER] = SimpleNamespace(async_validate_client_token=validate)
+        self.hass.data[CORE.DOMAIN][CORE.PAIRING_MANAGER] = SimpleNamespace(
+            async_validate_client_token=validate,
+            client_info=lambda cid: {"client_id": cid} if cid == "apple-tv" else None,
+        )
         self.hass.data[CORE.DOMAIN][CORE.DIAGNOSTICS_MANAGER] = SimpleNamespace(pending_for_target=lambda client_id: None)
         request = SimpleNamespace(app={"hass": self.hass}, headers={"Authorization": "Bearer paired-token"})
         return await API.CouchMateClientEntitiesView().get(request)

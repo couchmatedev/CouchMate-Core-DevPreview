@@ -20,7 +20,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENTS = ROOT / "custom_components"
 PACKAGE = COMPONENTS / "couchmate"
-EXPECTED_VERSION = "1.4.0-beta.16"
+EXPECTED_VERSION = "1.4.0-beta.18"
 EXPECTED_BRAND = "CouchMate Core Dev Preview"
 FORBIDDEN_NAMESPACES = (
     "/api/couchmate_dev/",
@@ -267,7 +267,7 @@ def check_http_views() -> None:
             views[node.name] = (url, name, relative(path))
             view_nodes[node.name] = node
 
-    require(len(views) == 40, f"expected 40 HTTP views, found {len(views)}")
+    require(len(views) == 41, f"expected 41 HTTP views, found {len(views)}")
     urls = [item[0] for item in views.values()]
     names = [item[1] for item in views.values()]
     duplicate_urls = sorted(value for value, count in Counter(urls).items() if count > 1)
@@ -348,6 +348,11 @@ def check_http_views() -> None:
         "pairing must preserve the explicitly approved dashboard:write capability",
     )
 
+    require("room-access:manage" not in allowed_capabilities,
+            "room management must require separate HA administrator delegation")
+    require("V2ClientRoomAccessView" in views and views["V2ClientRoomAccessView"][0]
+            == "/api/couchmate/v2/client/room-access", "missing room management endpoint")
+
     # Home Assistant dispatches path placeholders as keyword arguments:
     # ``handler(request, **request.match_info)``. A handler that omits one of
     # these names fails with HTTP 500 before its body is entered.
@@ -415,7 +420,7 @@ def main() -> int:
         return 1
     print(
         "release validation: PASS "
-        f"({EXPECTED_BRAND}, {EXPECTED_VERSION}, 40 unique HTTP views)"
+        f"({EXPECTED_BRAND}, {EXPECTED_VERSION}, 41 unique HTTP views)"
     )
     return 0
 

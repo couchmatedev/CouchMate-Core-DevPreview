@@ -8,7 +8,7 @@ from homeassistant.components import persistent_notification, websocket_api
 from homeassistant.components.frontend import async_register_built_in_panel, async_remove_panel
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_STATE_CHANGED, Platform
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers import (
     area_registry as ar,
     device_registry as dr,
@@ -122,15 +122,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data.setdefault(DOMAIN, {})
         pairing_manager = PairingManager(hass)
         await pairing_manager.async_initialize()
-        hass.data[DOMAIN][PAIRING_MANAGER] = pairing_manager
 
-        # Versioned CouchMate settings are isolated from the established selection and
-        # pairing stores. Existing CouchMate clients never read or mutate this
-        # manager and therefore retain their current behaviour.
+        # Never publish a usable pairing manager before room policies load.
         configuration_manager = ConfigurationManager(hass)
         await configuration_manager.async_initialize()
         background_manager = BackgroundManager(hass, configuration_manager)
         hass.data[DOMAIN][CONFIGURATION_MANAGER] = configuration_manager
+        hass.data[DOMAIN][PAIRING_MANAGER] = pairing_manager
         hass.data[DOMAIN][BACKGROUND_MANAGER] = background_manager
         hass.data[DOMAIN][DIAGNOSTICS_MANAGER] = DiagnosticsManager()
         try:
@@ -155,12 +153,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             stored_selection_model = dict(stored.get(CONF_SELECTION_MODEL, {}))
             if stored_selection_model.get("version") == SELECTION_MODEL_VERSION:
                 model_areas = dict(stored_selection_model.get("areas", {}))
-                stored_areas = []
-                stored_devices = []
-                stored_entities = []
-                stored_room_temperatures = {}
-                stored_room_humidities = {}
-                stored_room_climates = {}
+                # A favorites-only addition must preserve selections from the
+                # legacy area/device picker alongside the new rooms.
+                legacy = stored_selection_model.get("legacy_selection", {})
+                stored_areas = list(legacy.get(CONF_AREAS, []))
+                stored_devices = list(legacy.get(CONF_DEVICES, []))
+                stored_entities = list(legacy.get(CONF_ENTITIES, []))
+                stored_room_temperatures = dict(legacy.get(CONF_ROOM_TEMPERATURES, {}))
+                stored_room_humidities = dict(legacy.get(CONF_ROOM_HUMIDITIES, {}))
+                stored_room_climates = dict(legacy.get(CONF_ROOM_CLIMATES, {}))
                 stored_weather_entity = stored_selection_model.get("weather")
                 for area_id, area_cfg in model_areas.items():
                     if not isinstance(area_cfg, dict):
@@ -171,6 +172,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         stored_room_humidities[str(area_id)] = str(area_cfg["humidity"])
                     if area_cfg.get("climate"):
                         stored_room_climates[str(area_id)] = str(area_cfg["climate"])
+                    stored_entities.extend(
+                        eid for eid in area_cfg.get("room_lights", [])
+                        if isinstance(eid, str) and eid.startswith(("light.", "switch."))
+                    )
+                    stored_entities.extend(
+                        eid for eid in area_cfg.get("hero_right_entities", [])
+                        if isinstance(eid, str) and eid.startswith(("light.", "switch.", "cover.", "scene.", "script."))
+                    )
                     stored_entities.extend(
                         str(entity_id)
                         for entity_id in area_cfg.get("flow_entities", [])
@@ -432,8 +441,19 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 async def _async_setup_services(hass: HomeAssistant) -> None:
     """Set up services for CouchMate."""
 
-    @callback
-    def add_entity(call):
+    def admin_action(handler):
+        """Guard legacy HA actions that change the global device selection."""
+        async def run(call):
+            user_id = getattr(getattr(call, "context", None), "user_id", None)
+            user = await hass.auth.async_get_user(user_id) if user_id else None
+            if user is None or not user.is_admin:
+                _LOGGER.warning("Only a Home Assistant administrator can change CouchMate settings")
+                return
+            await handler(call)
+        return run
+
+    @admin_action
+    async def add_entity(call):
         """Add an entity to the filter list."""
         entity_id = call.data.get("entity_id")
         if entity_id and entity_id not in hass.data[DOMAIN]["entities"]:
@@ -443,8 +463,8 @@ async def _async_setup_services(hass: HomeAssistant) -> None:
             )
             _LOGGER.info("Added %s to CouchMate filter", entity_id)
 
-    @callback
-    def remove_entity(call):
+    @admin_action
+    async def remove_entity(call):
         """Remove an entity from the filter list."""
         entity_id = call.data.get("entity_id")
         if entity_id in hass.data[DOMAIN]["entities"]:
@@ -454,8 +474,8 @@ async def _async_setup_services(hass: HomeAssistant) -> None:
             )
             _LOGGER.info("Removed %s from CouchMate filter", entity_id)
 
-    @callback
-    def set_entities(call):
+    @admin_action
+    async def set_entities(call):
         """Set the complete entity filter list."""
         entities = call.data.get("entities", [])
         hass.data[DOMAIN]["entities"] = entities
@@ -464,6 +484,7 @@ async def _async_setup_services(hass: HomeAssistant) -> None:
         )
         _LOGGER.info("Updated CouchMate filter with %d entities", len(entities))
 
+    @admin_action
     async def uninstall(call):
         """Clean uninstall: remove the config entry while the
         integration code is still loaded.
@@ -508,6 +529,7 @@ async def _async_setup_services(hass: HomeAssistant) -> None:
             notification_id=f"{DOMAIN}_uninstalled",
         )
 
+    @admin_action
     async def approve_pairing(call):
         """Approve a pending Apple TV pairing code."""
         code = str(call.data.get("code", ""))
@@ -516,27 +538,13 @@ async def _async_setup_services(hass: HomeAssistant) -> None:
         if pending is None:
             _LOGGER.warning("Pairing code not found: %s", code)
             return
-        if pending.capabilities:
-            user_id = getattr(getattr(call, "context", None), "user_id", None)
-            user = await hass.auth.async_get_user(user_id) if user_id else None
-            if user is None or not getattr(user, "is_admin", False):
-                _LOGGER.warning(
-                    "Denied capability-bearing CouchMate pairing approval by a non-admin"
-                )
-                persistent_notification.async_create(
-                    hass,
-                    "Diese CouchMate-Kopplung fordert Schreibrechte an und muss von "
-                    "einem Home-Assistant-Administrator bestätigt werden.",
-                    title="CouchMate Core Dev Preview: Administrator erforderlich",
-                    notification_id=f"{DOMAIN}_pairing_admin_required",
-                )
-                return
         session = manager.approve(code)
         persistent_notification.async_dismiss(
             hass, f"{DOMAIN}_pairing_{session.session_id}"
         )
         _LOGGER.info("Approved CouchMate pairing for %s", session.device_name)
 
+    @admin_action
     async def reject_pairing(call):
         """Reject a pending Apple TV pairing code."""
         code = str(call.data.get("code", ""))

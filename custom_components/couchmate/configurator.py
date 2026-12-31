@@ -1,6 +1,7 @@
 """Graphical room, device and entity configurator for CouchMate."""
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 
 from aiohttp import web
@@ -24,6 +25,7 @@ from .const import (
 )
 from .storage import async_save_entities
 from .page_layout import render_page
+from .favorite_rooms import room_suggestions, selection_with_favorites
 from .flow import normalize_flow_mode
 from .energy_dashboard import energy_enabled
 from .security_dashboard import (
@@ -129,6 +131,67 @@ def _admin_required(request) -> web.Response | None:
     return web.json_response({"error": "admin_required"}, status=403)
 
 
+def _apply_selection(hass, data):
+    """Update the live filter before notifying the config-entry listener."""
+    from . import _resolve_filter
+    resolved = sorted(_resolve_filter(
+        hass, areas=data[CONF_AREAS], devices=data[CONF_DEVICES],
+        entities=data[CONF_ENTITIES], excluded_entities=data[CONF_EXCLUDED_ENTITIES],
+    ))
+    runtime = hass.data[DOMAIN]
+    runtime.update({
+        "areas": data[CONF_AREAS],
+        "devices": data[CONF_DEVICES],
+        "explicit_entities": data[CONF_ENTITIES],
+        "excluded_entities": data[CONF_EXCLUDED_ENTITIES],
+        "room_temperatures": data[CONF_ROOM_TEMPERATURES],
+        "room_humidities": data[CONF_ROOM_HUMIDITIES],
+        "room_climates": data[CONF_ROOM_CLIMATES],
+        "weather_entity": data[CONF_WEATHER_ENTITY],
+        "selection_model": data[CONF_SELECTION_MODEL],
+        "entities": resolved,
+    })
+    runtime.pop("energy_dashboard_cache", None)
+    runtime["energy_dashboard_generation"] = runtime.get("energy_dashboard_generation", 0) + 1
+    if entry := runtime.get("entry"):
+        hass.config_entries.async_update_entry(entry, data=data)
+    return resolved
+
+
+async def _apply_favorites(hass, choices):
+    """Insert new rooms only. Never round-trip another room through the UI."""
+    if not isinstance(choices, dict) or not choices:
+        return web.json_response({"error": "invalid_favorites"}, status=400)
+    runtime = hass.data[DOMAIN]
+    model = selection_with_favorites(hass, choices)
+    if model is None:
+        return web.json_response({"error": "favorites_changed"}, status=409)
+    data = {
+        CONF_AREAS: list(runtime["areas"]),
+        CONF_DEVICES: list(runtime["devices"]),
+        CONF_ENTITIES: list(runtime["explicit_entities"]),
+        CONF_EXCLUDED_ENTITIES: list(runtime["excluded_entities"]),
+        CONF_ROOM_TEMPERATURES: dict(runtime["room_temperatures"]),
+        CONF_ROOM_HUMIDITIES: dict(runtime["room_humidities"]),
+        CONF_ROOM_CLIMATES: dict(runtime["room_climates"]),
+        CONF_WEATHER_ENTITY: runtime["weather_entity"],
+        CONF_SELECTION_MODEL: model,
+    }
+    if not runtime["selection_model"].get("areas"):
+        legacy = {key: deepcopy(data[key]) for key in (
+            CONF_AREAS, CONF_DEVICES, CONF_ENTITIES, CONF_ROOM_TEMPERATURES,
+            CONF_ROOM_HUMIDITIES, CONF_ROOM_CLIMATES,
+        ) if data[key]}
+        if legacy:
+            model["legacy_selection"] = legacy
+        model["weather"] = data[CONF_WEATHER_ENTITY]
+    for ids in choices.values():
+        data[CONF_ENTITIES].extend(ids)
+    await async_save_entities(hass, data)
+    _apply_selection(hass, data)
+    return web.json_response({"success": True, "area_count": len(choices)})
+
+
 class CouchMateConfiguratorView(HomeAssistantView):
     url = "/couchmate/configurator"
     name = "couchmate:configurator"
@@ -171,6 +234,11 @@ class CouchMateConfiguratorDataView(HomeAssistantView):
         if not isinstance(show_room_climate, bool):
             show_room_climate = True
         explicit_entities = set(current.get("explicit_entities", []))
+        # A helper with its own area can belong to a bridge in another area.
+        # Display its single approval only in the actual room.
+        directly_assigned = {
+            eid for cfg in model_areas.values() for eid in cfg.get("room_lights", [])
+        }
         fully_selected_devices = set(current.get("devices", []))
         security_dashboard = configured_security_dashboard(selection_model)
         security_candidates = {"alarm": [], "camera": [], "contact": []}
@@ -194,6 +262,7 @@ class CouchMateConfiguratorDataView(HomeAssistantView):
                 "name": _name(entity, state, entity.entity_id),
             })
 
+        suggestions = room_suggestions(hass)
         result_areas = []
         for area in sorted(areas.areas.values(), key=lambda x: x.name.casefold()):
             area_devices = []
@@ -259,7 +328,7 @@ class CouchMateConfiguratorDataView(HomeAssistantView):
                     continue
                 device_entities = []
                 for entity in entities.entities.values():
-                    if entity.disabled or entity.device_id != device.id:
+                    if entity.disabled or entity.device_id != device.id or entity.entity_id in directly_assigned:
                         continue
                     state = hass.states.get(entity.entity_id)
                     device_entities.append({
@@ -294,8 +363,21 @@ class CouchMateConfiguratorDataView(HomeAssistantView):
                     "name": device.name_by_user or device.name or device.id,
                     "area_unassigned": device.area_id is None,
                 })
+            room_config = model_areas.get(area.id, {})
+            room_lights = room_config.get("room_lights", [])
+            for item in hero_right_candidates:
+                if item["entity_id"] not in room_lights:
+                    continue
+                # Give approved device-less helpers the same editing controls.
+                area_devices.append({
+                    "id": "room-light:" + item["entity_id"], "room_light": True,
+                    "name": item["name"], "manufacturer": "", "model": "",
+                    "selection_mode": "entities", "selected_count": 1,
+                    "entities": [{**item, "selected": True, "excluded": False}],
+                })
             result_areas.append({
                 "id": area.id,
+                "light_suggestions": suggestions[area.id],
                 "name": area.name,
                 "icon": getattr(area, "icon", None),
                 "selected": bool(model_areas.get(area.id)) or bool(room_temperatures.get(area.id)) or bool(room_humidities.get(area.id)) or bool(room_climates.get(area.id)),
@@ -311,7 +393,8 @@ class CouchMateConfiguratorDataView(HomeAssistantView):
                     in ("ring", "full_vertical", "full", "compact", "hidden")
                     else None
                 ),
-                "hero_order": hero_orders.get(area.id, []),
+                "hero_order": hero_orders.get(area.id, room_config.get("hero_order", [])),
+                "has_profile_order": area.id in hero_orders,
                 "hero_right_entities": list(dict(model_areas.get(area.id, {})).get("hero_right_entities", []))[:12],
                 "hero_right_candidates": sorted(hero_right_candidates, key=lambda item: item["name"].casefold()),
                 "flow_entities": list(
@@ -368,7 +451,20 @@ class CouchMateConfiguratorSaveView(HomeAssistantView):
             return denied
         hass = request.app["hass"]
         payload = await request.json()
-        raw_model = dict(payload.get("selection_model", {}))
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "invalid_request"}, status=400)
+        lock = hass.data[DOMAIN].setdefault("configurator_save_lock", asyncio.Lock())
+        async with lock:
+            if "favorites" in payload:
+                if set(payload) != {"favorites"}:
+                    return web.json_response({"error": "invalid_request"}, status=400)
+                return await _apply_favorites(hass, payload["favorites"])
+            if not isinstance(payload.get("selection_model"), dict):
+                return web.json_response({"error": "invalid_selection"}, status=400)
+            return await self._save_selection(hass, payload)
+
+    async def _save_selection(self, hass, payload):
+        raw_model = dict(payload["selection_model"])
         raw_areas = dict(raw_model.get("areas", {}))
 
         entity_registry = er.async_get(hass)
@@ -383,6 +479,7 @@ class CouchMateConfiguratorSaveView(HomeAssistantView):
         climates: dict[str, str] = {}
         hero_orders = _default_profile_hero_orders(hass)
         hero_layouts = _default_profile_hero_layouts(hass)
+        original_orders = hero_orders.copy()
         assigned_timers: set[str] = set()
         assigned_washdata_devices: set[str] = set()
         security_dashboard = normalize_security_dashboard(
@@ -412,6 +509,17 @@ class CouchMateConfiguratorSaveView(HomeAssistantView):
             if area_registry.async_get_area(area_id) is None or not isinstance(raw_area, dict):
                 continue
             area_cfg: dict = {"devices": {}}
+            previous = hass.data[DOMAIN]["selection_model"].get("areas", {}).get(area_id, {})
+            if previous.get("auto_media") is False:
+                area_cfg["auto_media"] = False
+            if isinstance(raw_area.get("room_lights"), list):
+                for eid in raw_area["room_lights"]:
+                    if not isinstance(eid, str) or eid not in previous.get("room_lights", []):
+                        continue
+                    entry = entity_registry.async_get(eid)
+                    if entry and not entry.disabled and _entity_area_id(entry, device_registry) == area_id:
+                        area_cfg.setdefault("room_lights", []).append(eid)
+                        explicit_entities.append(eid)
 
             area_cfg["flow_mode"] = normalize_flow_mode(raw_area.get("flow_mode"))
 
@@ -584,7 +692,16 @@ class CouchMateConfiguratorSaveView(HomeAssistantView):
                 if hero_layout:
                     hero_layouts[area_id] = hero_layout
 
-            if area_cfg.get("temperature") or area_cfg.get("humidity") or area_cfg.get("climate") or area_cfg.get("thermostat_card_style") or area_cfg.get("hero_order") or area_cfg.get("flow_entities") or area_cfg.get("hero_right_entities") or area_cfg.get("timer_entities") or area_cfg.get("washdata_devices") or area_cfg["flow_mode"] != "automatic" or area_cfg["devices"]:
+            # Editing an unrelated setting must not turn a deliberately
+            # empty (or short) profile order into an alphabetic selection.
+            if raw_area.get("preserve_profile_order") is True and area_id in original_orders:
+                hero_orders[area_id] = original_orders[area_id]
+                if "hero_order" in previous:
+                    area_cfg["hero_order"] = list(previous["hero_order"])
+                else:
+                    area_cfg.pop("hero_order", None)
+
+            if area_cfg.get("temperature") or area_cfg.get("humidity") or area_cfg.get("climate") or area_cfg.get("thermostat_card_style") or area_cfg.get("hero_order") or area_cfg.get("flow_entities") or area_cfg.get("hero_right_entities") or area_cfg.get("timer_entities") or area_cfg.get("washdata_devices") or area_cfg.get("room_lights") or area_cfg["flow_mode"] != "automatic" or area_cfg["devices"]:
                 model_areas[area_id] = area_cfg
 
         selected_devices = list(dict.fromkeys(selected_devices))
@@ -623,32 +740,7 @@ class CouchMateConfiguratorSaveView(HomeAssistantView):
             hero_orders,
             hero_layouts,
         )
-        from . import _resolve_filter
-        resolved = sorted(_resolve_filter(
-            hass,
-            areas=[],
-            devices=selected_devices,
-            entities=explicit_entities,
-            excluded_entities=[],
-        ))
-        runtime = hass.data.setdefault(DOMAIN, {})
-        runtime.update({
-            "areas": [],
-            "devices": selected_devices,
-            "explicit_entities": explicit_entities,
-            "excluded_entities": [],
-            "room_temperatures": temperatures,
-            "room_humidities": humidities,
-            "room_climates": climates,
-            "weather_entity": weather_entity,
-            "selection_model": selection_model,
-            "entities": resolved,
-        })
-        runtime.pop("energy_dashboard_cache", None)
-        runtime["energy_dashboard_generation"] = runtime.get("energy_dashboard_generation", 0) + 1
-        entry = runtime.get("entry")
-        if entry:
-            hass.config_entries.async_update_entry(entry, data=data)
+        resolved = _apply_selection(hass, data)
         return self.json({
             "success": True,
             "resolved_count": len(resolved),
@@ -687,6 +779,51 @@ HTML = r'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name
 .config-details{border:1px solid var(--line);border-radius:22px;background:#141a1d;margin:0 0 20px;overflow:hidden}.config-details>summary{cursor:pointer;padding:20px 24px;font-size:20px;font-weight:750;list-style:none}.config-details>summary::-webkit-details-marker{display:none}.config-details>summary::after{content:'⌄';float:right;color:var(--accent)}.config-details[open]>summary::after{content:'⌃'}.config-details>div{padding:0 20px 4px}.config-details .config-panel{margin-bottom:18px}
 .room-picker label,.list-toolbar label{display:block;font-size:16px;font-weight:700}.room-picker select,.list-toolbar input,.list-toolbar select,.room-search{width:100%;margin-top:8px;border:1px solid var(--line);border-radius:12px;background:var(--card2);color:#fff;padding:12px;font:inherit}.list-toolbar{display:grid;grid-template-columns:minmax(0,1fr) 220px;gap:14px;margin:0 0 12px}.list-count{margin:0 0 18px}.room-search{margin:0 0 12px}.tab-empty{padding:28px;border:1px dashed var(--line);border-radius:18px;color:var(--muted)}
 @media(max-width:760px){.config-tabs{top:0;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:8px}.config-tabs button{padding:9px 7px;font-size:14px}.config-tabs [data-config-tab="energy"]{grid-column:1/-1}.list-toolbar{grid-template-columns:1fr}.choice-grid,.entities{grid-template-columns:minmax(0,1fr)}.config-panel{padding:18px}.config-details>summary{padding:17px 18px}.config-details>div{padding:0 12px 2px}}
+.favorite-launch,.favorite-actions,.favorite-toolbar,.favorite-title{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.favorite-launch{margin:0 0 20px}
+.favorite-launch h2{margin:0}
+.favorite-launch button,.favorite-secondary{display:inline-flex;align-items:center;justify-content:center;gap:9px;min-height:44px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 15px;font:inherit;color:var(--accent);font-weight:650;cursor:pointer}
+.favorite-launch button:hover,.favorite-secondary:hover{background:#193b37}
+.favorite-launch button:disabled,.favorite-secondary:disabled{opacity:.5;cursor:default}
+.favorite-launch svg,.favorite-title svg{height:24px;width:24px;flex:none;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+#favoriteDialog{width:min(760px,95vw);padding:0;max-height:92dvh;background:var(--bg);color:inherit;border:1px solid var(--line);border-radius:24px;box-shadow:0 28px 90px #0009}
+#favoriteDialog::backdrop{background:#000b;backdrop-filter:blur(4px)}
+#favoriteDialog[open]{display:flex;flex-direction:column}
+#favoriteDialog h2{font-size:25px;margin:0}
+#favoriteDialog header,.favorite-actions{padding:20px 24px}
+#favoriteDialog header{border-bottom:1px solid var(--line)}
+#favoriteDialog .sub{font-size:15px;margin:6px 0 0}
+#favoriteBody{padding:18px 24px;overflow:auto;overscroll-behavior:contain}
+.favorite-title{justify-content:flex-start;flex-wrap:nowrap}
+.favorite-title svg{color:var(--accent)}
+.favorite-toolbar{margin-bottom:14px}
+.favorite-toolbar label,.favorite-group label{display:flex;align-items:center;gap:12px;cursor:pointer;min-height:44px}
+#favoriteDialog input{flex:none;width:20px;height:20px;margin:0;accent-color:var(--accent)}
+.favorite-group{background:var(--card);border:1px solid var(--line);border-radius:16px;margin-bottom:14px;overflow:hidden}
+.favorite-group>label{padding:12px 16px;font-weight:700;font-size:18px;background:var(--card2)}
+.favorite-group>label small{margin-left:auto;color:var(--accent);white-space:nowrap;font-size:14px}
+.favorite-item{padding:12px 16px;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px}
+.favorite-item label{min-width:0;flex:1}
+.favorite-item label span,.favorite-group b{overflow-wrap:anywhere;min-width:0}
+.favorite-item small{display:block;color:var(--muted);margin-top:4px;font-size:14px}
+.favorite-item .order-actions button{height:40px;width:40px}
+.favorite-item input:disabled+span{opacity:.62}
+.favorite-actions{border-top:1px solid var(--line)}
+#favoriteDialog details{color:var(--muted);font-size:15px;margin:12px 0;overflow-wrap:anywhere}
+#favoriteDialog summary{cursor:pointer;line-height:1.5}
+#favoriteAlert{color:var(--danger);width:100%;margin:0}
+#favoriteAlert:empty{display:none}
+#favoriteDialog :focus-visible,.favorite-launch button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media(max-width:600px){
+  #favoriteDialog header,.favorite-actions,#favoriteBody{padding:14px}
+  #favoriteDialog h2{font-size:21px}
+  .favorite-item,.favorite-group>label{padding:10px}
+  .favorite-item .order-actions{gap:4px}
+  .favorite-item .order-actions button{width:36px}
+  .favorite-launch button{width:100%}
+  .favorite-actions{gap:8px}
+  .favorite-actions button{flex:1;padding:11px 8px;font-size:15px;min-height:44px}
+}
 </style><!--CORE_PAGE_STYLES--></head><body><main class="wrap">
 <!--CORE_PAGE_HEADER-->
 <nav id="configTabs" class="config-tabs" role="tablist" aria-label="Geräte und Funktionen">
@@ -703,7 +840,30 @@ HTML = r'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name
 </section>
 <section id="securityTab" class="section hidden" role="tabpanel" aria-labelledby="tabSecurityButton"></section>
 <section id="energyTab" class="section hidden" role="tabpanel" aria-labelledby="tabEnergyButton"></section>
-<section id="areas" class="section"><div id="energyDashboardPanel" class="config-panel"><h3>Energie-Dashboard</h3><p class="sub">Optionales Dashboard mit heutigen Stromsummen und Tagesverlauf aus der bestehenden Home-Assistant-Energy-Konfiguration. Dazu müssen Energiequellen und Recorder-Statistiken in Home Assistant eingerichtet sein.</p><label class="choice"><input id="energyDashboardEnabled" type="checkbox"><span><b>Energie-Dashboard anzeigen</b><span class="sub">Verwendet Netzbezug, Einspeisung, Solar- und Batteriespeicherwerte aus Home Assistant Energy. Es werden keine Steuerbefehle gesendet.</span></span></label></div><div id="securityDashboardPanel" class="config-panel"><h3>Sicherheits-Dashboard</h3><p class="sub">Optionales Dashboard für Alarmanlagen, Kamerabilder und Tür-/Fensterkontakte. Die Ansicht zeigt nur die hier gewählten Quellen. Eine PIN wird nie gespeichert.</p><label class="choice"><input id="securityDashboardEnabled" type="checkbox"><span><b>Sicherheits-Dashboard anzeigen</b><span class="sub">Scharf-/Unscharfschalten ist nur für ausdrücklich gewählte Alarmanlagen möglich.</span></span></label><h4>Alarmanlagen</h4><div id="securityAlarmGrid" class="entities"></div><h4>Kameras und Bilder</h4><div id="securityCameraGrid" class="entities"></div><h4>Tür- und Fensterkontakte</h4><div id="securityContactGrid" class="entities"></div></div><div id="weatherPanel" class="config-panel"><h3>Wettervorhersage</h3><p class="sub">Wähle optional eine globale Wetter-Entität für Uhrzeit und Forecast auf allen Apple TVs.</p><div id="weatherGrid" class="choice-grid"></div></div><div id="thermostatStylePanel" class="config-panel"><h3>Hero-Darstellung</h3><p class="sub">Der Thermostat-Standard gilt für alle Räume und kann im Raum gezielt überschrieben werden.</p><div id="thermostatStyleGrid" class="choice-grid"></div><div class="choice-grid" style="margin-top:16px"><label class="choice"><input id="showRoomName" type="checkbox"><span><b>Raumname anzeigen</b><span class="sub">Blendet nur den Raumnamen oberhalb des Hero ein oder aus.</span></span></label><label class="choice"><input id="showRoomClimate" type="checkbox"><span><b>Raumklima anzeigen</b><span class="sub">Blendet Temperatur und Humidity-Icon unabhängig vom Raumnamen ein oder aus.</span></span></label></div></div><h2>Räume</h2><div id="areaGrid" class="grid"></div></section>
+<section id="areas" class="section"><div id="energyDashboardPanel" class="config-panel"><h3>Energie-Dashboard</h3><p class="sub">Optionales Dashboard mit heutigen Stromsummen und Tagesverlauf aus der bestehenden Home-Assistant-Energy-Konfiguration. Dazu müssen Energiequellen und Recorder-Statistiken in Home Assistant eingerichtet sein.</p><label class="choice"><input id="energyDashboardEnabled" type="checkbox"><span><b>Energie-Dashboard anzeigen</b><span class="sub">Verwendet Netzbezug, Einspeisung, Solar- und Batteriespeicherwerte aus Home Assistant Energy. Es werden keine Steuerbefehle gesendet.</span></span></label></div><div id="securityDashboardPanel" class="config-panel"><h3>Sicherheits-Dashboard</h3><p class="sub">Optionales Dashboard für Alarmanlagen, Kamerabilder und Tür-/Fensterkontakte. Die Ansicht zeigt nur die hier gewählten Quellen. Eine PIN wird nie gespeichert.</p><label class="choice"><input id="securityDashboardEnabled" type="checkbox"><span><b>Sicherheits-Dashboard anzeigen</b><span class="sub">Scharf-/Unscharfschalten ist nur für ausdrücklich gewählte Alarmanlagen möglich.</span></span></label><h4>Alarmanlagen</h4><div id="securityAlarmGrid" class="entities"></div><h4>Kameras und Bilder</h4><div id="securityCameraGrid" class="entities"></div><h4>Tür- und Fensterkontakte</h4><div id="securityContactGrid" class="entities"></div></div><div id="weatherPanel" class="config-panel"><h3>Wettervorhersage</h3><p class="sub">Wähle optional eine globale Wetter-Entität für Uhrzeit und Forecast auf allen Apple TVs.</p><div id="weatherGrid" class="choice-grid"></div></div><div id="thermostatStylePanel" class="config-panel"><h3>Hero-Darstellung</h3><p class="sub">Der Thermostat-Standard gilt für alle Räume und kann im Raum gezielt überschrieben werden.</p><div id="thermostatStyleGrid" class="choice-grid"></div><div class="choice-grid" style="margin-top:16px"><label class="choice"><input id="showRoomName" type="checkbox"><span><b>Raumname anzeigen</b><span class="sub">Blendet nur den Raumnamen oberhalb des Hero ein oder aus.</span></span></label><label class="choice"><input id="showRoomClimate" type="checkbox"><span><b>Raumklima anzeigen</b><span class="sub">Blendet Temperatur und Humidity-Icon unabhängig vom Raumnamen ein oder aus.</span></span></label></div></div><div class="favorite-launch">
+  <h2>Räume</h2>
+  <button type="button" id="suggestFavorites" aria-haspopup="dialog" disabled>Favoriten automatisch vorschlagen</button>
+</div>
+<dialog id="favoriteDialog" aria-labelledby="favoriteHeading" aria-describedby="favoriteHelp">
+  <header>
+    <div class="favorite-title"><h2 id="favoriteHeading">Lichtfavoriten für Apple TV</h2></div>
+    <p id="favoriteHelp" class="sub">Wähle bis zu drei Lichter pro neuem Raum. Mit „Übernehmen“ gibst du die markierten Funktionen für gekoppelte Geräte frei. Eingerichtete Räume bleiben unverändert.</p>
+  </header>
+  <div id="favoriteBody">
+    <div class="favorite-toolbar">
+      <label><input id="toggleFavorites" type="checkbox">Alle Räume auswählen</label>
+      <span id="favoriteTotal" aria-live="polite" class="sub"></span>
+    </div>
+    <div id="favoriteGroups"></div>
+    <div id="favoriteSkipped"></div>
+  </div>
+  <footer class="favorite-actions">
+    <p id="favoriteAlert" role="alert"></p>
+    <button id="cancelFavorites" class="favorite-secondary" type="button" autofocus>Abbrechen</button>
+    <button id="applyFavorites" class="primary" type="button">Übernehmen</button>
+  </footer>
+</dialog>
+<div id="areaGrid" class="grid"></div></section>
 <section id="devices" class="section hidden" role="tabpanel" aria-labelledby="tabDevicesButton"><button class="back" id="backAreas">← Räume</button><div class="crumb" id="areaName"></div>
 <div class="config-panel room-picker"><label for="deviceRoomSelect">Raum auswählen</label><select id="deviceRoomSelect"></select></div>
 <div id="deviceListSection"><div class="list-toolbar"><label for="deviceSearch">Gerät suchen<input id="deviceSearch" type="search" placeholder="Name, Typ oder Hersteller" autocomplete="off"></label><label for="deviceSort">Sortieren nach<select id="deviceSort"><option value="name">Name A–Z</option><option value="type">Typ, dann Name</option></select></label></div><p id="deviceCount" class="sub list-count" aria-live="polite"></p></div>
@@ -1073,6 +1233,151 @@ function renderWashdataChoices(){
         washdataGrid.append(row);
     }
 }
+let savedSelection, applyingFavorites = false;
+const originalControls = new Map();
+const favoriteDraft = new Map();
+const favoriteUI = Object.fromEntries([...document.querySelectorAll('#favoriteDialog, #favoriteDialog [id], #suggestFavorites')].map(el=>[el.id,el]));
+favoriteUI.suggestFavorites.insertAdjacentHTML('afterbegin',icon('light'));
+favoriteUI.favoriteHeading.parentElement.insertAdjacentHTML('afterbegin',icon('light'));
+
+function syncFavoriteTotals(){
+    const drafts = [...favoriteDraft.values()];
+    const count = drafts.filter(d=>d.active).length;
+    const total = drafts.reduce((n,d)=>n+(d.active?d.order.length:0),0);
+    favoriteUI.favoriteTotal.textContent = count+' '+(count===1?'Raum':'Räume')+' · '+total+' '+(total===1?'Favorit':'Favoriten');
+    favoriteUI.toggleFavorites.checked = count>0 && count===drafts.length;
+    favoriteUI.toggleFavorites.indeterminate = count>0 && count<drafts.length;
+    favoriteUI.applyFavorites.disabled = total===0 || applyingFavorites;
+}
+
+function renderFavoriteRoom(draft, focusID, action){
+    const {room,card,order,active} = draft;
+    const items = room.light_suggestions;
+    const ranked = [...order.map(id=>items.find(e=>e.entity_id===id)), ...items.filter(e=>!order.includes(e.entity_id))];
+    card.innerHTML = '<label><input type="checkbox"><b>'+esc(room.name)+'</b><small>'+(active?order.length:0)+' / 3</small></label>';
+    const roomToggle = card.querySelector('input');
+    roomToggle.checked = active;
+    roomToggle.onchange = ()=>{
+        draft.active = roomToggle.checked;
+        if(!order.length)draft.order=items.slice(0,3).map(e=>e.entity_id);
+        renderFavoriteRoom(draft);
+        card.querySelector('input').focus({preventScroll:true});
+    };
+    let nextFocus;
+    if(active) for(const item of ranked){
+        const id = item.entity_id, index = order.indexOf(id);
+        const row = document.createElement('div');
+        row.className='favorite-item';
+        row.innerHTML='<label><input type="checkbox"><span><b>'+esc(item.name)+'</b><small>'+esc(item.reason)+'</small><small>'+esc(id)+'</small></span></label>';
+        const check=row.querySelector('input');
+        check.checked=index>=0;
+        check.disabled=index<0 && order.length>=3;
+        check.onchange=()=>{
+            if(index>=0)order.splice(index,1);
+            else if(order.length<3)order.push(id);
+            if(!order.length)draft.active=false;
+            renderFavoriteRoom(draft,id);
+        };
+        if(id===focusID)nextFocus=check;
+        if(index>=0 && order.length>1){
+            const actions=document.createElement('div');actions.className='order-actions';
+            for(const step of [-1,1]){
+                const button=document.createElement('button');button.type='button';
+                button.textContent=step<0?'↑':'↓';
+                button.setAttribute('aria-label',item.name+(step<0?' nach oben':' nach unten'));
+                button.disabled=index+step<0||index+step>=order.length;
+                button.onclick=()=>{
+                    order.splice(index,1);order.splice(index+step,0,id);
+                    renderFavoriteRoom(draft,id,step);
+                };
+                if(id===focusID && action===step && !button.disabled)nextFocus=button;
+                actions.append(button);
+            }
+            row.append(actions);
+        }
+        card.append(row);
+    }
+    if(active && items.length>3 && order.length===3){
+        const note=document.createElement('p');note.className='favorite-item sub';
+        note.textContent='Entferne ein Häkchen, um ein anderes Licht zu wählen.';
+        card.insertBefore(note,card.children[4]);
+    }
+    if(focusID)(nextFocus||roomToggle).focus({preventScroll:true});
+    syncFavoriteTotals();
+}
+
+function showFavorites(){
+    const ui=favoriteUI;
+    if(!data || save.disabled)return;
+    if(JSON.stringify(buildSelectionModel())!==savedSelection){
+        showToast('','Ungespeicherte Änderungen','Speichere zuerst deine aktuelle Auswahl. Danach kannst du die Vorschläge prüfen.');
+        return;
+    }
+    ui.favoriteAlert.textContent='';
+    ui.favoriteGroups.replaceChildren();ui.favoriteSkipped.replaceChildren();
+    favoriteDraft.clear();
+    const protectedNames=[],emptyNames=[];
+    for(const room of data.areas){
+        const items=room.light_suggestions;
+        if(!items){protectedNames.push(room.name);continue}
+        if(!items.length){emptyNames.push(room.name);continue}
+        const card=document.createElement('section');card.className='favorite-group';
+        const draft={room,card,active:true,order:items.slice(0,3).map(item=>item.entity_id)};
+        favoriteDraft.set(room.id,draft);
+        ui.favoriteGroups.append(card);
+        renderFavoriteRoom(draft);
+    }
+    ui.toggleFavorites.parentElement.classList.toggle('hidden',!favoriteDraft.size);
+    ui.toggleFavorites.disabled=!favoriteDraft.size;
+    if(!favoriteDraft.size)ui.favoriteGroups.textContent='Keine neuen Räume mit passenden Lichtern gefunden.';
+    for(const [names,title] of [[protectedNames,'Bereits eingerichtet oder ausgeschlossen'],[emptyNames,'Keine geeigneten Lichter']]){
+        if(!names.length)continue;
+        const note=document.createElement('details');
+        const summary=document.createElement('summary');summary.textContent=title+' ('+names.length+')';
+        note.append(summary,document.createTextNode(names.join(' · ')));
+        ui.favoriteSkipped.append(note);
+    }
+    syncFavoriteTotals();
+    ui.favoriteDialog.showModal();
+    ui.favoriteBody.scrollTop=0;
+}
+
+favoriteUI.toggleFavorites.onchange=()=>{
+    const active=favoriteUI.toggleFavorites.checked;
+    for(const draft of favoriteDraft.values()){
+        draft.active=active;
+        if(active && !draft.order.length)draft.order=draft.room.light_suggestions.slice(0,3).map(e=>e.entity_id);
+        renderFavoriteRoom(draft);
+    }
+};
+favoriteUI.suggestFavorites.onclick=showFavorites;
+favoriteUI.cancelFavorites.onclick=()=>favoriteUI.favoriteDialog.close();
+favoriteUI.favoriteDialog.oncancel=e=>{if(applyingFavorites)e.preventDefault()};
+favoriteUI.applyFavorites.onclick=async()=>{
+    const ui=favoriteUI;
+    const favorites=Object.fromEntries([...favoriteDraft].filter(([,d])=>d.active && d.order.length).map(([id,d])=>[id,d.order]));
+    if(!Object.keys(favorites).length||applyingFavorites)return;
+    applyingFavorites=true;
+    ui.favoriteBody.inert=true;
+    ui.cancelFavorites.disabled=ui.applyFavorites.disabled=true;
+    ui.applyFavorites.textContent='Speichert …';
+    ui.favoriteAlert.textContent='';
+    try{
+        const r=await api('/api/couchmate/configurator/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({favorites})});
+        const result=await r.json();
+        if(!result.success)throw new Error('SAVE');
+        location.reload();
+    }catch(error){
+        ui.favoriteAlert.textContent=error.message==='HTTP 409'?'Die Räume oder Lichter haben sich geändert. Lade die Seite neu und prüfe die Vorschläge erneut.':
+            error.message==='AUTH'?'Bitte melde dich in Home Assistant als Administrator an.':'Die Favoriten konnten nicht gespeichert werden. Prüfe die Verbindung und lade die Seite neu.';
+        applyingFavorites=false;
+        ui.favoriteBody.inert=false;
+        ui.cancelFavorites.disabled=false;
+        ui.applyFavorites.textContent='Übernehmen';
+        syncFavoriteTotals();
+    }
+};
+
 function renderAreas(){
     showCoreSection('configurator');
     areas.classList.remove('hidden');devices.classList.add('hidden');entities.classList.add('hidden');
@@ -1144,12 +1449,99 @@ function renderRoomSettings(){
 function renderDevices(){showConfigTab('devices',area?.id)}
 
 function renderEntities(){devices.classList.add('hidden');entities.classList.remove('hidden');deviceName.textContent=`${area.name} · ${device.name}`;entityGrid.innerHTML='';let st=deviceState(device);selectWholeDevice.checked=st.mode==='all';selectWholeDevice.onchange=()=>{if(selectWholeDevice.checked)setDeviceState(device.id,{mode:'all',entities:new Set()});else setDeviceState(device.id,{mode:'none',entities:new Set()});renderEntities()};for(const e of device.entities){st=deviceState(device);const row=document.createElement('label');row.className='entity';row.innerHTML=`<input type="checkbox" ${(st.mode==='all'||(st.mode==='entities'&&st.entities.has(e.entity_id)))?'checked':''} ${st.mode==='all'?'disabled':''}><span><b>${esc(e.name)}</b><span class="sub">${esc(e.entity_id)}</span></span>`;const c=row.querySelector('input');c.onchange=()=>{const current=deviceState(device);const ids=current.mode==='entities'?new Set(current.entities):new Set();if(c.checked)ids.add(e.entity_id);else ids.delete(e.entity_id);setDeviceState(device.id,{mode:'entities',entities:ids})};entityGrid.append(row)}}
-function buildSelectionModel(){const model={version:2,energy_dashboard:{enabled:selected.energyEnabled},security_dashboard:{enabled:selected.securityEnabled,alarm_entity_ids:[...new Set(selected.securityAlarms)],camera_entity_ids:[...new Set(selected.securityCameras)],contact_entity_ids:[...new Set(selected.securityContacts)]},weather:selected.weather,thermostat_card_style:selected.thermostatStyle,show_room_name:selected.showRoomName,show_room_climate:selected.showRoomClimate,areas:{}};for(const a of data.areas){const cfg={devices:{}};const flowMode=selected.flowModes[a.id]||'automatic';if(flowMode!=='automatic')cfg.flow_mode=flowMode;if(selected.temperatures[a.id])cfg.temperature=selected.temperatures[a.id];if(selected.humidities[a.id])cfg.humidity=selected.humidities[a.id];if(selected.climates[a.id])cfg.climate=selected.climates[a.id];if(selected.thermostatStyles[a.id])cfg.thermostat_card_style=selected.thermostatStyles[a.id];cfg.hero_layout={...roomHeroLayout(a),thermostat_card_style:selected.thermostatStyles[a.id]??selected.thermostatStyle};const order=normalizedHeroOrder(a).map(e=>e.entity_id);if(order.length)cfg.hero_order=order;const right=(selected.right[a.id]||[]).slice(0,12);if(right.length)cfg.hero_right_entities=right;const flow=(selected.flows[a.id]||[]).slice(0,3);if(flow.length)cfg.flow_entities=flow;const timers=[...new Set(selected.timers[a.id]||[])];if(timers.length)cfg.timer_entities=timers;const washdata=[...new Set(selected.washdata[a.id]||[])];if(washdata.length)cfg.washdata_devices=washdata;for(const d of a.devices){const st=deviceState(d);if(st.mode==='all')cfg.devices[d.id]={mode:'all',entities:[]};else if(st.mode==='entities'&&st.entities.size)cfg.devices[d.id]={mode:'entities',entities:[...st.entities]}}if(cfg.temperature||cfg.humidity||cfg.climate||cfg.thermostat_card_style||cfg.hero_order||cfg.hero_right_entities||cfg.flow_entities||cfg.timer_entities||cfg.washdata_devices||cfg.flow_mode||Object.keys(cfg.devices).length)model.areas[a.id]=cfg}return model}
+function buildSelectionModel(){
+    const model={
+        version:2, energy_dashboard:{enabled:selected.energyEnabled},
+        security_dashboard:{
+            enabled:selected.securityEnabled,
+            alarm_entity_ids:[...new Set(selected.securityAlarms)],
+            camera_entity_ids:[...new Set(selected.securityCameras)],
+            contact_entity_ids:[...new Set(selected.securityContacts)]
+        },
+        weather:selected.weather, thermostat_card_style:selected.thermostatStyle,
+        show_room_name:selected.showRoomName, show_room_climate:selected.showRoomClimate, areas:{}
+    };
+    for(const a of data.areas){
+        const cfg={devices:{}};
+        const flowMode=selected.flowModes[a.id]||'automatic';
+        if(flowMode!=='automatic')cfg.flow_mode=flowMode;
+        if(selected.temperatures[a.id])cfg.temperature=selected.temperatures[a.id];
+        if(selected.humidities[a.id])cfg.humidity=selected.humidities[a.id];
+        if(selected.climates[a.id])cfg.climate=selected.climates[a.id];
+        if(selected.thermostatStyles[a.id])cfg.thermostat_card_style=selected.thermostatStyles[a.id];
+        cfg.hero_layout={...roomHeroLayout(a),thermostat_card_style:selected.thermostatStyles[a.id]??selected.thermostatStyle};
+        const order=normalizedHeroOrder(a).map(e=>e.entity_id);
+        if(order.length)cfg.hero_order=order;
+        if(a.has_profile_order && originalControls.get(a.id)===JSON.stringify(order))cfg.preserve_profile_order=true;
+        const right=(selected.right[a.id]||[]).slice(0,12);
+        if(right.length)cfg.hero_right_entities=right;
+        const flow=(selected.flows[a.id]||[]).slice(0,3);
+        if(flow.length)cfg.flow_entities=flow;
+        const timers=[...new Set(selected.timers[a.id]||[])];
+        if(timers.length)cfg.timer_entities=timers;
+        const washdata=[...new Set(selected.washdata[a.id]||[])];
+        if(washdata.length)cfg.washdata_devices=washdata;
+        for(const d of a.devices){
+            const st=deviceState(d);
+            if(d.room_light){
+                if(st.mode==='all'||st.entities.has(d.entities[0].entity_id)){
+                    (cfg.room_lights??=[]).push(d.entities[0].entity_id);
+                }
+                continue;
+            }
+            if(st.mode==='all')cfg.devices[d.id]={mode:'all',entities:[]};
+            else if(st.mode==='entities'&&st.entities.size)cfg.devices[d.id]={mode:'entities',entities:[...st.entities]};
+        }
+        if(cfg.temperature||cfg.humidity||cfg.climate||cfg.thermostat_card_style||cfg.hero_order||
+           cfg.hero_right_entities||cfg.flow_entities||cfg.timer_entities||cfg.washdata_devices||
+           cfg.room_lights||cfg.flow_mode||Object.keys(cfg.devices).length)model.areas[a.id]=cfg;
+    }
+    return model;
+}
 setupConfigTabs();
-api('/api/couchmate/configurator/data').then(r=>r.json()).then(j=>{data=j;selected.energyEnabled=j.energy_dashboard?.enabled===true;selected.securityEnabled=j.security_dashboard?.enabled===true;selected.securityAlarms=[...new Set(j.security_dashboard?.alarm_entity_ids||[])];selected.securityCameras=[...new Set(j.security_dashboard?.camera_entity_ids||[])];selected.securityContacts=[...new Set(j.security_dashboard?.contact_entity_ids||[])];selected.weather=j.weather_entity??null;selected.thermostatStyle=j.thermostat_card_style??'full';selected.showRoomName=j.show_room_name??true;selected.showRoomClimate=j.show_room_climate??true;for(const a of data.areas){if(a.temperature_entity)selected.temperatures[a.id]=a.temperature_entity;if(a.humidity_entity)selected.humidities[a.id]=a.humidity_entity;if(a.climate_entity)selected.climates[a.id]=a.climate_entity;const heroLayout=a.hero_layout||{};selected.layouts[a.id]={device_card_style:heroLayout.device_card_style||'bubble',camera_card_style:heroLayout.camera_card_style||'large',media_card_style:heroLayout.media_card_style||'transport'};if(heroLayout.thermostat_card_style)selected.thermostatStyles[a.id]=heroLayout.thermostat_card_style;else if(a.thermostat_card_style)selected.thermostatStyles[a.id]=a.thermostat_card_style;selected.orders[a.id]=a.hero_order||[];selected.right[a.id]=[...new Set(a.hero_right_entities||[])].slice(0,12);selected.flows[a.id]=[...new Set(a.flow_entities||[])].slice(0,3);selected.timers[a.id]=[...new Set(a.timer_entities||[])];selected.washdata[a.id]=[...new Set(a.washdata_devices||[])];selected.flowModes[a.id]=['automatic','custom','hidden'].includes(a.flow_mode)?a.flow_mode:'automatic';for(const d of a.devices){const ids=new Set(d.entities.filter(e=>e.selected).map(e=>e.entity_id));if(d.selection_mode==='all')selected.devices.set(d.id,{mode:'all',entities:new Set()});else if(ids.size)selected.devices.set(d.id,{mode:'entities',entities:ids})}}renderAreas();const route=new URL(location.href);if(route.searchParams.get('section')==='flow')renderFlowPage(route.searchParams.get('room'));else showConfigTab(route.searchParams.get('tab')||'rooms',route.searchParams.get('room'))}).catch(e=>showToast('error','Konfigurator konnte nicht geladen werden',e.message==='AUTH'?'Öffne die Seite im selben Browser, in dem du bei Home Assistant angemeldet bist.':e.message));
+api('/api/couchmate/configurator/data').then(r=>r.json()).then(j=>{data=j;selected.energyEnabled=j.energy_dashboard?.enabled===true;selected.securityEnabled=j.security_dashboard?.enabled===true;selected.securityAlarms=[...new Set(j.security_dashboard?.alarm_entity_ids||[])];selected.securityCameras=[...new Set(j.security_dashboard?.camera_entity_ids||[])];selected.securityContacts=[...new Set(j.security_dashboard?.contact_entity_ids||[])];selected.weather=j.weather_entity??null;selected.thermostatStyle=j.thermostat_card_style??'full';selected.showRoomName=j.show_room_name??true;selected.showRoomClimate=j.show_room_climate??true;for(const a of data.areas){if(a.temperature_entity)selected.temperatures[a.id]=a.temperature_entity;if(a.humidity_entity)selected.humidities[a.id]=a.humidity_entity;if(a.climate_entity)selected.climates[a.id]=a.climate_entity;const heroLayout=a.hero_layout||{};selected.layouts[a.id]={device_card_style:heroLayout.device_card_style||'bubble',camera_card_style:heroLayout.camera_card_style||'large',media_card_style:heroLayout.media_card_style||'transport'};if(heroLayout.thermostat_card_style)selected.thermostatStyles[a.id]=heroLayout.thermostat_card_style;else if(a.thermostat_card_style)selected.thermostatStyles[a.id]=a.thermostat_card_style;selected.orders[a.id]=a.hero_order||[];selected.right[a.id]=[...new Set(a.hero_right_entities||[])].slice(0,12);selected.flows[a.id]=[...new Set(a.flow_entities||[])].slice(0,3);selected.timers[a.id]=[...new Set(a.timer_entities||[])];selected.washdata[a.id]=[...new Set(a.washdata_devices||[])];selected.flowModes[a.id]=['automatic','custom','hidden'].includes(a.flow_mode)?a.flow_mode:'automatic';for(const d of a.devices){const ids=new Set(d.entities.filter(e=>e.selected).map(e=>e.entity_id));if(d.selection_mode==='all')selected.devices.set(d.id,{mode:'all',entities:new Set()});else if(ids.size)selected.devices.set(d.id,{mode:'entities',entities:ids})}}
+for(const room of data.areas){
+    if(room.has_profile_order)originalControls.set(room.id,JSON.stringify(normalizedHeroOrder(room).map(e=>e.entity_id)));
+}
+savedSelection=JSON.stringify(buildSelectionModel());favoriteUI.suggestFavorites.disabled=false;renderAreas();const route=new URL(location.href);if(route.searchParams.get('section')==='flow')renderFlowPage(route.searchParams.get('room'));else showConfigTab(route.searchParams.get('tab')||'rooms',route.searchParams.get('room'))}).catch(e=>showToast('error','Konfigurator konnte nicht geladen werden',e.message==='AUTH'?'Öffne die Seite im selben Browser, in dem du bei Home Assistant angemeldet bist.':e.message));
 document.querySelectorAll('.nav a[data-core-section]').forEach(link=>{if(link.dataset.coreSection==='management')return;link.onclick=event=>{if(!data)return;event.preventDefault();navigateCore(link.dataset.coreSection)}});
 window.addEventListener('popstate',()=>{if(!data)return;const route=new URL(location.href);if(route.searchParams.get('section')==='flow')renderFlowPage(route.searchParams.get('room'));else showConfigTab(route.searchParams.get('tab')||'rooms',route.searchParams.get('room'))});
-backAreas.onclick=()=>showConfigTab('rooms',area?.id,true);backDevices.onclick=()=>showConfigTab('devices',area?.id);save.onclick=async()=>{save.disabled=true;save.textContent='Speichert …';showToast('', 'Auswahl wird gespeichert','Bitte einen Moment warten.');try{const r=await api('/api/couchmate/configurator/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({selection_model:buildSelectionModel()})});const j=await r.json();if(!j.success)throw new Error('Unbekannter Speicherfehler');showToast('ok','Auswahl erfolgreich gespeichert',`${j.area_count} Räume · ${j.entity_count} einzelne Funktionen · ${j.climate_count} Thermostate · Wetter ${j.weather_configured?'fest gewählt':'automatisch'}`)}catch(e){showToast('error','Speichern fehlgeschlagen',e.message==='AUTH'?'Die Home-Assistant-Anmeldung ist abgelaufen. Bitte Home Assistant neu laden.':e.message)}finally{save.disabled=false;save.textContent='Auswahl speichern'}};
+backAreas.onclick=()=>showConfigTab('rooms',area?.id,true);
+backDevices.onclick=()=>showConfigTab('devices',area?.id);
+save.onclick=async()=>{
+    save.disabled=true;
+    save.textContent='Speichert …';
+    showToast('', 'Auswahl wird gespeichert','Bitte einen Moment warten.');
+    try{
+        const model=buildSelectionModel();
+        const r=await api('/api/couchmate/configurator/save',{
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({selection_model:model})
+        });
+        const j=await r.json();
+        if(!j.success)throw new Error('Unbekannter Speicherfehler');
+        for(const room of data.areas){
+            const sent=model.areas[room.id];
+            if(!sent)continue;
+            room.light_suggestions=null;
+            if(sent.hero_order){
+                room.has_profile_order=true;
+                originalControls.set(room.id,JSON.stringify(sent.hero_order));
+                sent.preserve_profile_order=true;
+            }
+        }
+        savedSelection=JSON.stringify(model);
+        showToast('ok','Auswahl erfolgreich gespeichert',[
+            j.area_count+' Räume',j.entity_count+' einzelne Funktionen',j.climate_count+' Thermostate',
+            'Wetter '+(j.weather_configured?'fest gewählt':'automatisch')
+        ].join(' · '));
+    }catch(e){
+        showToast('error','Speichern fehlgeschlagen',e.message==='AUTH'?
+            'Die Home-Assistant-Anmeldung ist abgelaufen. Bitte Home Assistant neu laden.':e.message);
+    }finally{
+        save.disabled=false;
+        save.textContent='Auswahl speichern';
+    }
+};
 </script></body></html>'''
 
 

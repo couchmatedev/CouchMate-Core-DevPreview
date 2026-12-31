@@ -4,11 +4,12 @@ This module deliberately uses its own Home Assistant ``Store`` key.  It does
 not read from or write to the existing entity-selection storage and can be
 introduced without changing the behaviour of existing CouchMate clients.
 
-The manager owns four kinds of data:
+The manager owns the following data:
 
 * shared home settings,
 * private background metadata in a reserved top-level namespace,
-* named Apple TV profiles, and
+* named profiles with optional room permissions,
+* administrator-delegated management grants, and
 * the assignment of paired clients to those profiles.
 
 All values crossing the public boundary are defensive copies.  Mutating
@@ -22,7 +23,6 @@ from collections.abc import Mapping
 from copy import deepcopy
 import hashlib
 import json
-import logging
 import math
 import re
 import unicodedata
@@ -37,8 +37,6 @@ from .const import (
     CONFIGURATION_STORAGE_VERSION,
     DEFAULT_PROFILE_ID,
 )
-
-_LOGGER = logging.getLogger(__name__)
 
 DEFAULT_PROFILE_NAME = "Standard"
 
@@ -105,6 +103,14 @@ class NotFoundError(ConfigurationError, LookupError):
         self.resource = resource
         self.identifier = identifier
         super().__init__(f"{resource} not found: {identifier}")
+
+
+_UNCHANGED = object()
+
+
+def _room_list(value: Any) -> list[str] | None:
+    """Never coerce an empty/invalid list to unrestricted access."""
+    return None if value is None else sorted(_dashboard_order(value, path="allowed_area_ids"))
 
 
 def _default_profile() -> dict[str, Any]:
@@ -469,6 +475,9 @@ def _validate_document(value: Any) -> dict[str, Any]:
                 "must be an object",
                 path=f"configuration.profiles.{profile_id}.settings",
             )
+        # No migration write. Old profiles without an ACL retain full access.
+        if "allowed_area_ids" in profile:
+            profile["allowed_area_ids"] = _room_list(profile["allowed_area_ids"])
         # Additive migration: keep tile order outside replaceable settings so
         # old clients cannot accidentally remove it with a settings update.
         profile["dashboard_layout"] = _validate_dashboard_layout(
@@ -488,6 +497,14 @@ def _validate_document(value: Any) -> dict[str, Any]:
                 "must reference an existing profile",
                 path=f"configuration.client_assignments.{client_id}",
             )
+    if "room_managers" in document:
+        managers = _dashboard_order(document["room_managers"], path="room_managers")
+        # Assignments and grants share one Store transaction. Restricting the
+        # default profile also revokes grants for implicitly assigned clients.
+        document["room_managers"] = [
+            cid for cid in managers
+            if profiles[assignments.get(cid, DEFAULT_PROFILE_ID)].get("allowed_area_ids") is None
+        ]
     return document
 
 
@@ -505,24 +522,17 @@ class ConfigurationManager:
     async def async_initialize(self) -> None:
         """Load the stored document once.
 
-        Invalid data is never partially exposed or overwritten during load.  A
-        later valid mutation starts from safe defaults and replaces it through
-        Home Assistant's atomic ``Store`` implementation.
+        Never replace unreadable permissions with an unrestricted default.
+        Let setup fail and preserve the original document for recovery.
         """
         if self._initialized:
             return
         async with self._lock:
             if self._initialized:
                 return
-            try:
-                stored = await self._store.async_load()
-                if stored is not None:
-                    self._data = _validate_document(stored)
-            except Exception:  # noqa: BLE001 - corrupt storage must not break setup
-                _LOGGER.exception(
-                    "Unable to load CouchMate shared configuration; using defaults"
-                )
-                self._data = _default_document()
+            stored = await self._store.async_load()
+            if stored is not None:
+                self._data = _validate_document(stored)
             self._initialized = True
 
     async def async_remove(self) -> None:
@@ -535,6 +545,41 @@ class ConfigurationManager:
     def snapshot(self) -> dict[str, Any]:
         """Return the complete configuration as a defensive copy."""
         return deepcopy(self._data)
+
+    def room_access(self, client_id: str) -> tuple[str, frozenset[str] | None]:
+        """Resolve the current profile on every request without copying settings."""
+        if not self._initialized:
+            return "", frozenset()
+        profile_id = self._data["client_assignments"].get(client_id, DEFAULT_PROFILE_ID)
+        allowed = self._data["profiles"][profile_id].get("allowed_area_ids")
+        return profile_id, None if allowed is None else frozenset(allowed)
+
+    def manages_rooms(self, client_id: str) -> bool:
+        return (client_id in self._data.get("room_managers", ())
+                and self.room_access(client_id)[1] is None)
+
+    async def async_set_room_manager(
+        self, client_id: str, enabled: bool, expected_revision: int
+    ) -> None:
+        """Only the HA admin view may grant or revoke delegation."""
+        await self.async_initialize()
+        cid = _require_identifier(client_id, field="client_id")
+        if not isinstance(enabled, bool):
+            raise ValidationError("must be a boolean", path="can_manage_room_access")
+        async with self._lock:
+            self._check_revision(_require_revision(expected_revision))
+            if enabled and self.room_access(cid)[1] is not None:
+                raise ValidationError("requires an unrestricted profile", path="client_id")
+            managers = set(self._data.get("room_managers", ()))
+            if (cid in managers) == enabled:
+                return
+            if enabled:
+                managers.add(cid)
+            else:
+                managers.discard(cid)
+            candidate = deepcopy(self._data)
+            candidate["room_managers"] = sorted(managers)
+            await self._commit(candidate)
 
     def client_snapshot(self, client_id: str) -> dict[str, Any]:
         """Return the effective shared configuration for one paired client."""
@@ -739,6 +784,8 @@ class ConfigurationManager:
         name: str,
         copy_from_profile_id: str | None = None,
         expected_revision: int | None = None,
+        *,
+        allowed_area_ids: Any = _UNCHANGED,
     ) -> dict[str, Any]:
         """Create a named profile, optionally copying another profile's settings."""
         await self.async_initialize()
@@ -765,6 +812,10 @@ class ConfigurationManager:
                 "settings": source_settings,
                 "dashboard_layout": source_layout,
             }
+            if allowed_area_ids is not _UNCHANGED:
+                profile["allowed_area_ids"] = _room_list(allowed_area_ids)
+            elif copy_from_profile_id is not None and "allowed_area_ids" in source:
+                profile["allowed_area_ids"] = deepcopy(source["allowed_area_ids"])
             candidate = deepcopy(self._data)
             candidate["profiles"][profile_id] = profile
             await self._commit(candidate)
@@ -776,8 +827,10 @@ class ConfigurationManager:
         name: str | None = None,
         settings: Mapping[str, Any] | None = None,
         expected_revision: int | None = None,
+        *,
+        allowed_area_ids: Any = _UNCHANGED,
     ) -> dict[str, Any]:
-        """Update a profile's display name and/or settings."""
+        """Update profile fields without replacing unedited data or assignments."""
         await self.async_initialize()
         normalized_profile_id = _require_identifier(profile_id, field="profile_id")
         normalized_name = _require_profile_name(name) if name is not None else None
@@ -793,6 +846,8 @@ class ConfigurationManager:
                 raise NotFoundError("profile", normalized_profile_id)
             candidate = deepcopy(self._data)
             profile = candidate["profiles"][normalized_profile_id]
+            if allowed_area_ids is not _UNCHANGED:
+                profile["allowed_area_ids"] = _room_list(allowed_area_ids)
             if normalized_name is not None:
                 profile["name"] = normalized_name
             if safe_settings is not None:
@@ -818,6 +873,9 @@ class ConfigurationManager:
             if normalized_profile_id not in self._data["profiles"]:
                 raise NotFoundError("profile", normalized_profile_id)
             candidate = deepcopy(self._data)
+            if (candidate["profiles"][normalized_profile_id].get("allowed_area_ids") is not None
+                    and normalized_profile_id in candidate["client_assignments"].values()):
+                raise ValidationError("Reassign devices before deleting a restricted profile", path="profile_id")
             del candidate["profiles"][normalized_profile_id]
             candidate["client_assignments"] = {
                 client_id: (
@@ -863,10 +921,13 @@ class ConfigurationManager:
         await self.async_initialize()
         normalized_client_id = _require_identifier(client_id, field="client_id")
         async with self._lock:
-            if normalized_client_id not in self._data["client_assignments"]:
+            if (normalized_client_id not in self._data["client_assignments"]
+                    and normalized_client_id not in self._data.get("room_managers", ())):
                 return False
             candidate = deepcopy(self._data)
-            del candidate["client_assignments"][normalized_client_id]
+            candidate["client_assignments"].pop(normalized_client_id, None)
+            if normalized_client_id in candidate.get("room_managers", ()):
+                candidate["room_managers"].remove(normalized_client_id)
             await self._commit(candidate)
             return True
 

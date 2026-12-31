@@ -2,6 +2,24 @@
 
 `/api/couchmate/v2/client/dashboard-layout` uses the existing paired-client bearer token. GET is available to every paired client. PUT requires the explicitly approved `dashboard:write` capability. Existing `configuration:write` grants are also accepted. The narrow dashboard capability does not grant access to profile assignment, settings replacement, backgrounds, or admin routes.
 
+## Room access and delegation
+
+Existing profiles with no `allowed_area_ids` and profiles with an explicit JSON `null` include all current and future areas shared in Core. An array grants only listed Home Assistant area IDs, intersected with currently available areas and shared devices. An empty array grants no rooms. Profile copies inherit the list. Reassign clients before deleting their restricted profile.
+
+A Home Assistant administrator can delegate management to an unrestricted configuration writer with `PATCH /api/couchmate/v2/admin/clients/{client_id}`, including `expected_revision` and `can_manage_room_access`. The client configuration reports `room-access:manage` while the grant is active. Pairing and ordinary settings writes cannot grant it. Restricting the managing device removes the grant. For initial pairing, the administrator can pass `profile_id` as a query parameter when approving the session.
+
+An authorized manager reads `GET /api/couchmate/v2/client/room-access` for the current global revision, profiles with explicit area rules, registry areas and client assignments. Send one of the following bodies per PUT to the same route. Always use the current revision.
+
+```jsonl
+{"expected_revision":42,"name":"Guests","allowed_area_ids":["hall"]}
+{"expected_revision":43,"profile_id":"guests","allowed_area_ids":[]}
+{"expected_revision":44,"client_id":"living-room-tv","profile_id":"guests"}
+```
+
+Use the profile ID returned by Core. A successful write returns a new management snapshot or `{"access_revoked":true}` when the caller lost access. Reload on HTTP 409 and review changes before saving. HTTP 403 denies a missing grant, HTTP 400 rejects unknown areas and malformed requests. Ordinary client profile reads expose only the assigned profile. Profile assignment requires management access or a Home Assistant administrator.
+
+Match `room_access_profile_id`, `room_access_restricted` and, for restricted profiles, `room_access_area_ids` on configuration and entity responses before merging them. For restricted profiles, use registered area IDs for room orders and `hero|<area_id>` with eligible entity IDs for hero orders. The server projects settings and orders to the permitted subset and preserves hidden entries during edits. The opaque ID examples below describe unrestricted profiles.
+
 ## Read
 
 GET returns HTTP 200 with `Cache-Control: no-store`.

@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import (
+    CONFIGURATION_MANAGER, DOMAIN,
     PAIRING_CLIENT_STORAGE_KEY,
     PAIRING_CLIENT_STORAGE_VERSION,
     PAIRING_SESSION_LIFETIME_SECONDS,
@@ -42,6 +43,7 @@ class PairingSession:
     expires_at: datetime
     status: PairingStatus = PairingStatus.WAITING
     exchange_token: str | None = None
+    profile_id: str | None = None
     capabilities: tuple[str, ...] = ()
 
     def refresh_status(self) -> PairingStatus:
@@ -126,9 +128,10 @@ class PairingManager:
         session_id = self._session_ids_by_code.get(self.normalize_code(code))
         return self.get_by_session_id(session_id) if session_id else None
 
-    def approve(self, code: str) -> PairingSession | None:
+    def approve(self, code: str, *, profile_id: str | None = None) -> PairingSession | None:
         session = self.get_by_code(code)
         if session and session.refresh_status() == PairingStatus.WAITING:
+            session.profile_id = profile_id
             session.status = PairingStatus.APPROVED
             session.exchange_token = secrets.token_urlsafe(32)
         return session
@@ -154,6 +157,19 @@ class PairingManager:
                 return None
 
             client_id = secrets.token_urlsafe(18)
+            # Install the chosen profile before the credential can be used.
+            # A deleted/changed profile must never fall back to default.
+            configuration = self._hass.data[DOMAIN][CONFIGURATION_MANAGER]
+            if session.profile_id is not None:
+                from .configuration import NotFoundError
+                try:
+                    await configuration.async_assign_profile(client_id, session.profile_id)
+                except NotFoundError:
+                    session.status = PairingStatus.CANCELLED
+                    return None
+                if session.refresh_status() != PairingStatus.APPROVED:
+                    await configuration.async_remove_client_assignment(client_id)
+                    return None
             access_token = secrets.token_urlsafe(48)
             self._clients[client_id] = {
                 "device_name": session.device_name,
@@ -166,6 +182,8 @@ class PairingManager:
                 await self._async_save_clients()
             except Exception:
                 self._clients.pop(client_id, None)
+                if session.profile_id is not None:
+                    await configuration.async_remove_client_assignment(client_id)
                 raise
             session.status = PairingStatus.EXCHANGED
             session.exchange_token = None
@@ -177,7 +195,7 @@ class PairingManager:
             if hmac.compare_digest(client.get("token_hash", ""), token_hash):
                 client["last_seen"] = datetime.now(UTC).isoformat()
                 await self._async_save_clients()
-                return client_id
+                return client_id if self._clients.get(client_id) is client else None
         return None
 
     def list_pending_sessions(self) -> list[PairingSession]:

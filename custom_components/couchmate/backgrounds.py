@@ -78,11 +78,11 @@ class BackgroundConfigurationManager(Protocol):
     """Configuration-manager surface used by :class:`BackgroundManager`."""
 
     async def async_set_background(
-        self, area_id: str, metadata: Mapping[str, Any]
+        self, area_id: str, metadata: Mapping[str, Any], expected_revision: int | None = None
     ) -> None:
         """Persist background metadata for an area."""
 
-    async def async_remove_background(self, area_id: str) -> None:
+    async def async_remove_background(self, area_id: str, *, expected_revision: int | None = None) -> None:
         """Remove background metadata for an area."""
 
     async def async_set_home_background(self, metadata: Mapping[str, Any]) -> None:
@@ -227,6 +227,7 @@ class BackgroundManager:
         focal_y: float = 0.5,
         include_4k: bool = False,
         content_type: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         """Validate and store a room background, returning its metadata.
 
@@ -243,6 +244,7 @@ class BackgroundManager:
             focal_y=focal_y,
             include_4k=include_4k,
             content_type=content_type,
+            expected_revision=expected_revision,
         )
 
     async def async_store_home_background(
@@ -278,6 +280,7 @@ class BackgroundManager:
         focal_y: float,
         include_4k: bool,
         content_type: str | None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         """Store one image in an explicit home or area scope."""
 
@@ -311,7 +314,7 @@ class BackgroundManager:
                     await self._configuration_manager.async_set_home_background(metadata)
                 else:
                     await self._configuration_manager.async_set_background(
-                        area_id, metadata
+                        area_id, metadata, expected_revision=expected_revision
                     )
             except Exception:
                 # Preserve any files referenced by the previous configuration.
@@ -337,7 +340,7 @@ class BackgroundManager:
 
             return deepcopy(metadata)
 
-    async def async_remove_background(self, area_id: str) -> bool:
+    async def async_remove_background(self, area_id: str, *, expected_revision: int | None = None) -> bool:
         """Remove an area's override; it then inherits the home background."""
 
         area_id = _validate_area_id(area_id)
@@ -346,7 +349,7 @@ class BackgroundManager:
                 self._configuration_manager.background_override_for_area(area_id)
                 is not None
             )
-            await self._configuration_manager.async_remove_background(area_id)
+            await self._configuration_manager.async_remove_background(area_id, expected_revision=expected_revision)
             try:
                 await self._hass.async_add_executor_job(
                     self._remove_target_directory, _area_directory_name(area_id)

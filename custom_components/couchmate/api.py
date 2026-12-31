@@ -30,6 +30,14 @@ from .diagnostics import DiagnosticsManager, SCREENSHOT_MAX_BYTES
 from .energy_dashboard import async_energy_dashboard_payload
 from .flow import flow_modes_for_selection
 from .pairing import PairingManager, PairingStatus
+from .room_access import access_fields, client_areas
+from .room_entities import (
+    _effective_client_entity_ids,
+    allowed_entities,
+    entity_area,
+    room_attributes,
+    valid_room_service_data,
+)
 from .security_dashboard import (
     ALARM_SERVICES,
     alarm_metadata,
@@ -43,6 +51,10 @@ from .storage import async_save_entities
 from .washdata import selected_washdata_rooms, washdata_entry_id, washdata_sensor_entity_ids
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _is_admin(request: web.Request) -> bool:
+    return getattr(request.get("hass_user"), "is_admin", False) is True
 
 
 def _manager(hass: HomeAssistant) -> PairingManager:
@@ -143,25 +155,7 @@ def _entity_payload(hass: HomeAssistant, entity_id: str) -> dict[str, Any] | Non
     area_reg = ar.async_get(hass)
     entry = ent_reg.async_get(entity_id)
     device = dev_reg.async_get(entry.device_id) if entry and entry.device_id else None
-    area_id = (entry.area_id if entry else None) or (device.area_id if device else None)
-    if device is not None and washdata_entry_id(device) is not None:
-        # A room-local WashData pick is a CouchMate assignment. It does not
-        # mutate the device or the individual sensors in Home Assistant.
-        area_id = selected_washdata_rooms(
-            hass.data.get(DOMAIN, {}).get("selection_model", {})
-        ).get(device.id, area_id)
-    if area_id is None and entity_id.startswith("timer."):
-        # Helpers need not belong to a HA area. The configurator can assign
-        # such a timer to exactly one CouchMate room without changing HA.
-        selection_model = hass.data.get(DOMAIN, {}).get("selection_model", {})
-        model_areas = selection_model.get("areas", {}) if isinstance(selection_model, dict) else {}
-        if isinstance(model_areas, dict):
-            area_id = next((
-                room_id for room_id, room in model_areas.items()
-                if isinstance(room, dict)
-                and isinstance(room.get("timer_entities"), list)
-                and entity_id in room["timer_entities"]
-            ), None)
+    area_id = entity_area(hass, entity_id, entry, device)
     area = area_reg.async_get_area(area_id) if area_id else None
 
     name = None
@@ -185,117 +179,6 @@ def _entity_payload(hass: HomeAssistant, entity_id: str) -> dict[str, Any] | Non
         "device_class": entry.device_class if entry else None,
         "unit_of_measurement": entry.unit_of_measurement if entry else None,
     }
-
-
-def _effective_client_entity_ids(hass: HomeAssistant) -> list[str]:
-    """Return the entities exposed to and controllable by a CouchMate client."""
-    domain_data = hass.data.get(DOMAIN, {})
-    configured_area_ids = list(domain_data.get("areas", []))
-    full_device_ids = set(domain_data.get("devices", []))
-    explicit_entity_ids = list(domain_data.get("explicit_entities", []))
-    excluded_entity_ids = list(domain_data.get("excluded_entities", []))
-    room_temperature_ids = dict(domain_data.get("room_temperatures", {}))
-    room_humidity_ids = dict(domain_data.get("room_humidities", {}))
-    room_climate_ids = dict(domain_data.get("room_climates", {}))
-    selection_model = dict(domain_data.get("selection_model", {}))
-    configured_flow_entity_ids = [
-        str(entity_id)
-        for area_cfg in dict(selection_model.get("areas", {})).values()
-        if isinstance(area_cfg, dict)
-        for entity_id in area_cfg.get("flow_entities", [])[:3]
-        if entity_id
-    ]
-    configured_timer_entity_ids = [
-        entity_id
-        for area_cfg in dict(selection_model.get("areas", {})).values()
-        if isinstance(area_cfg, dict) and isinstance(area_cfg.get("timer_entities"), list)
-        for entity_id in area_cfg["timer_entities"]
-        if isinstance(entity_id, str) and entity_id.startswith("timer.")
-    ]
-    entity_registry = er.async_get(hass)
-    device_registry = dr.async_get(hass)
-    configured_washdata_entity_ids = [
-        entity_id
-        for device_id in selected_washdata_rooms(selection_model)
-        if (device := device_registry.async_get(device_id)) is not None
-        for entity_id in washdata_sensor_entity_ids(device, entity_registry).values()
-    ]
-    security_dashboard = configured_security_dashboard(selection_model)
-    configured_security_entity_ids = (
-        [
-            entity_id
-            for kind, field in (
-                ("alarm", "alarm_entity_ids"),
-                ("camera", "camera_entity_ids"),
-                ("contact", "contact_entity_ids"),
-            )
-            for entity_id in security_dashboard[field]
-            if valid_security_entity(
-                entity_id, kind, entity_registry.async_get(entity_id), hass.states.get(entity_id)
-            )
-        ]
-        if security_dashboard["enabled"] else []
-    )
-
-    # Resolve registry-backed selections for every client snapshot instead of
-    # relying on the flattened list created when Core started or the selection
-    # was saved. Home Assistant can add an entity to a selected device or add a
-    # device to a legacy selected area at any time; polling clients must see
-    # those changes without a Core reload.
-    from . import _resolve_filter
-
-    selected = sorted(_resolve_filter(
-        hass,
-        areas=configured_area_ids,
-        devices=list(full_device_ids),
-        entities=explicit_entity_ids,
-        excluded_entities=excluded_entity_ids,
-    ))
-
-    full_device_entity_ids = [
-        entry.entity_id
-        for entry in entity_registry.entities.values()
-        if entry.device_id in full_device_ids
-        and hass.states.get(entry.entity_id) is not None
-    ]
-
-    selection_model_area_ids = {
-        str(area_id)
-        for area_id in dict(selection_model.get("areas", {})).keys()
-        if area_id
-    }
-    configured_media_entity_ids: list[str] = []
-    for entry in entity_registry.entities.values():
-        if entry.disabled or not entry.entity_id.startswith("media_player."):
-            continue
-        if hass.states.get(entry.entity_id) is None:
-            continue
-        device = device_registry.async_get(entry.device_id) if entry.device_id else None
-        entity_area_id = entry.area_id or (device.area_id if device else None)
-        if entity_area_id and entity_area_id in selection_model_area_ids:
-            configured_media_entity_ids.append(entry.entity_id)
-
-    effective_entity_ids = list(dict.fromkeys([
-        *selected,
-        *full_device_entity_ids,
-        *configured_media_entity_ids,
-        *room_temperature_ids.values(),
-        *room_humidity_ids.values(),
-        *room_climate_ids.values(),
-        *configured_flow_entity_ids,
-        *configured_timer_entity_ids,
-        *configured_washdata_entity_ids,
-        *configured_security_entity_ids,
-    ]))
-
-    # Weather is configured once for the global dashboard header. It must not
-    # enter the room entity stream, otherwise the weather station's Home
-    # Assistant area (for example "Garten") becomes an unintended room.
-    return [
-        entity_id
-        for entity_id in effective_entity_ids
-        if not entity_id.startswith("weather.")
-    ]
 
 
 def _washdata_appliance_payloads(
@@ -379,6 +262,8 @@ class CouchMateEntitiesView(HomeAssistantView):
     requires_auth = True
 
     async def get(self, request: web.Request) -> web.Response:
+        if not _is_admin(request):
+            return web.json_response({"error": "admin_required"}, status=403)
         hass = request.app["hass"]
         if DOMAIN not in hass.data:
             return web.json_response({"error": "CouchMate Core Dev Preview not configured"}, status=400)
@@ -402,6 +287,8 @@ class CouchMateEntitiesView(HomeAssistantView):
         )
 
     async def post(self, request: web.Request) -> web.Response:
+        if not _is_admin(request):
+            return web.json_response({"error": "admin_required"}, status=403)
         hass = request.app["hass"]
         try:
             data = vol.Schema({vol.Required("entities"): [str]})(await request.json())
@@ -419,10 +306,12 @@ class CouchMateInfoView(HomeAssistantView):
     requires_auth = True
 
     async def get(self, request: web.Request) -> web.Response:
+        if not _is_admin(request):
+            return web.json_response({"error": "admin_required"}, status=403)
         hass = request.app["hass"]
         return web.json_response({
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.16",
+            "version": "1.4.0-beta.18",
             "domain": DOMAIN,
             "filtered_entities_count": len(hass.data.get(DOMAIN, {}).get("entities", [])),
             "pairing": True,
@@ -452,7 +341,7 @@ class PairingCreateView(HomeAssistantView):
         )
         requested_rights = []
         if "configuration:write" in session.capabilities:
-            requested_rights.append("Profile und Dashboard-Einstellungen ändern")
+            requested_rights.append("Layout im zugewiesenen Profil ändern")
         if "dashboard:write" in session.capabilities:
             requested_rights.append("Dashboard-Kacheln im zugewiesenen Profil anordnen")
         if "backgrounds:write" in session.capabilities:
@@ -464,7 +353,7 @@ class PairingCreateView(HomeAssistantView):
         )
         persistent_notification.async_create(
             hass,
-            f"Ein Apple TV namens **{session.device_name}** möchte sich mit CouchMate verbinden. "
+            f"Ein Gerät namens **{session.device_name}** möchte sich mit CouchMate verbinden. "
             f"Kopplungscode: **{session.code}**.{rights_notice} Öffne in der Sidebar "
             "**CouchMate Core Dev Preview → Apple TVs & Design**, oder bestätige ihn "
             f"über den Dienst `{DOMAIN}.approve_pairing`.",
@@ -496,16 +385,14 @@ class PairingApproveView(HomeAssistantView):
     requires_auth = True
 
     async def post(self, request: web.Request) -> web.Response:
+        if not _is_admin(request):
+            return _pairing_response({"error": "admin_required"}, status=403)
         data = await request.json()
         manager = _manager(request.app["hass"])
         code = str(data.get("code", ""))
         pending = manager.get_by_code(code)
         if not pending:
             return _pairing_response({"error": "code_not_found"}, status=404)
-        if pending.capabilities:
-            user = request.get("hass_user")
-            if user is None or not getattr(user, "is_admin", False):
-                return _pairing_response({"error": "admin_required"}, status=403)
         session = manager.approve(code)
         return _pairing_response(session.public_dict())
 
@@ -531,7 +418,18 @@ async def _client_id_from_request(request: web.Request) -> str | None:
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token:
         return None
-    return await _manager(request.app["hass"]).async_validate_client_token(token)
+    hass = request.app["hass"]
+    manager = hass.data.get(DOMAIN, {}).get(PAIRING_MANAGER)
+    if manager is None:
+        return None
+    client_id = await manager.async_validate_client_token(token)
+    return client_id if hass.data.get(DOMAIN, {}).get(PAIRING_MANAGER) is manager else None
+
+
+def _still_paired(hass: HomeAssistant, client_id: str) -> bool:
+    """A revoked client has no assignment. Never give it the default profile."""
+    manager = hass.data.get(DOMAIN, {}).get(PAIRING_MANAGER)
+    return manager is not None and manager.client_info(client_id) is not None
 
 
 class PairingCancelView(HomeAssistantView):
@@ -565,13 +463,16 @@ class CouchMateClientInfoView(HomeAssistantView):
         if client_id is None:
             return web.json_response({"error": "unauthorized"}, status=401)
         hass = request.app["hass"]
+        areas = client_areas(hass, client_id)
+        count = (len(hass.data.get(DOMAIN, {}).get("entities", [])) if areas is None
+                 else len(allowed_entities(hass, areas)))
         return web.json_response({
             "client_id": client_id,
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.16",
+            "version": "1.4.0-beta.18",
             "status": "active",
-            "entities_count": len(hass.data.get(DOMAIN, {}).get("entities", [])),
-        })
+            "entities_count": count,
+        }, headers={"Cache-Control": "no-store"})
 
 
 class CouchMateClientEntitiesView(HomeAssistantView):
@@ -584,12 +485,21 @@ class CouchMateClientEntitiesView(HomeAssistantView):
         if client_id is None:
             return web.json_response({"error": "unauthorized"}, status=401)
         hass = request.app["hass"]
+        access = access_fields(hass, client_id)
+        areas = client_areas(hass, client_id)
+        scope = None if areas is None else allowed_entities(hass, areas)
         selected = list(hass.data.get(DOMAIN, {}).get("entities", []))
         explicit_entity_ids = list(hass.data.get(DOMAIN, {}).get("explicit_entities", []))
         full_device_ids = list(hass.data.get(DOMAIN, {}).get("devices", []))
         room_temperature_ids = dict(hass.data.get(DOMAIN, {}).get("room_temperatures", {}))
         room_humidity_ids = dict(hass.data.get(DOMAIN, {}).get("room_humidities", {}))
         selection_model = dict(hass.data.get(DOMAIN, {}).get("selection_model", {}))
+        if scope is not None:
+            selection_model["areas"] = {
+                area_id: room for area_id, room in selection_model.get("areas", {}).items()
+                if area_id in areas
+            }
+            selection_model.pop("security_dashboard", None)
         thermostat_card_style = selection_model.get("thermostat_card_style", "full")
         if thermostat_card_style not in ("ring", "full_vertical", "full", "compact", "hidden"):
             thermostat_card_style = "full"
@@ -626,10 +536,30 @@ class CouchMateClientEntitiesView(HomeAssistantView):
             and isinstance(area_cfg.get("flow_entities"), list)
         }
         profile_hero_order, hero_layouts = _profile_hero_configuration(hass, client_id)
-        if profile_hero_order:
-            hero_entity_order = profile_hero_order
-        effective_selected = _effective_client_entity_ids(hass)
+        # A profile can override just one room. Even [] is an explicit choice.
+        hero_entity_order.update(profile_hero_order)
+        effective_selected = _effective_client_entity_ids(hass) if scope is None else list(scope)
         room_climate_ids = _resolved_room_climate_ids(hass, effective_selected)
+        if scope is not None:
+            # Keep entity references out of *all* metadata maps, even when
+            # stale profile overrides or renamed devices cross room boundaries.
+            def scoped_orders(orders):
+                return {
+                    area: [eid for eid in ids if isinstance(eid, str) and scope.get(eid) == area]
+                    for area, ids in orders.items() if area in areas
+                }
+
+            def scoped_sources(sources):
+                return {area: eid for area, eid in sources.items() if scope.get(eid) == area}
+
+            hero_entity_order = scoped_orders(hero_entity_order)
+            hero_right_entity_order = scoped_orders(hero_right_entity_order)
+            flow_entity_order = scoped_orders(flow_entity_order)
+            hero_layouts = {area: layout for area, layout in hero_layouts.items() if area in areas}
+            room_temperature_ids = scoped_sources(room_temperature_ids)
+            room_humidity_ids = scoped_sources(room_humidity_ids)
+            room_climate_ids = scoped_sources(room_climate_ids)
+            selected = [eid for eid in selected if eid in scope]
         entities: list[dict[str, Any]] = []
         skipped: list[str] = []
 
@@ -639,6 +569,14 @@ class CouchMateClientEntitiesView(HomeAssistantView):
                 if payload is None:
                     skipped.append(entity_id)
                     continue
+                if scope is not None:
+                    payload["attributes"] = room_attributes(entity_id, payload["attributes"])
+                    # A device may have entities spread across several rooms.
+                    # Never grant sibling access or disclose a foreign device.
+                    device_id = payload["device_id"]
+                    device = dr.async_get(hass).async_get(device_id) if device_id else None
+                    if device is not None and device.area_id and device.area_id != scope[entity_id]:
+                        payload["device_id"] = payload["device_name"] = None
                 if entity_id.startswith(("camera.", "image.")):
                     # The paired-client boundary has its own snapshot proxy.
                     # Never leak Home Assistant's rotating image access token
@@ -656,13 +594,23 @@ class CouchMateClientEntitiesView(HomeAssistantView):
                 entities.append(payload)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.exception("Unable to serialize CouchMate client entity %s", entity_id)
-                skipped.append(f"{entity_id}: {err}")
+                skipped.append(entity_id if scope is not None else f"{entity_id}: {err}")
 
         washdata_appliances = _washdata_appliance_payloads(
             hass,
             {entity["entity_id"] for entity in entities},
             full_device_ids,
         )
+        if scope is not None:
+            washdata_appliances = [
+                appliance for appliance in washdata_appliances
+                if appliance["area_id"] in areas
+                and all(scope.get(eid) == appliance["area_id"]
+                        for eid in appliance["sensor_entity_ids"].values())
+            ]
+            # An allowed entity never implies all entities of its device.
+            full_device_ids = []
+            explicit_entity_ids = [entity["entity_id"] for entity in entities]
         security_selection = normalize_security_dashboard(
             selection_model.get("security_dashboard"), er.async_get(hass), hass.states
         )
@@ -806,7 +754,9 @@ class CouchMateClientEntitiesView(HomeAssistantView):
             if configured_weather_entity
             else [entity_id for entity_id in selected if entity_id.startswith("weather.")]
         )
-        if not weather_entity_ids:
+        if scope is not None:
+            weather_entity_ids = []
+        elif not weather_entity_ids:
             weather_entity_ids = [state.entity_id for state in hass.states.async_all("weather") if state.state not in ("unknown", "unavailable")]
 
         if weather_entity_ids:
@@ -837,11 +787,20 @@ class CouchMateClientEntitiesView(HomeAssistantView):
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.debug("Unable to load daily weather forecast for %s: %s", weather_entity_id, err)
 
-        screenshot_request = _diagnostics(hass).pending_for_target(client_id)
-        energy_dashboard = await async_energy_dashboard_payload(hass, selection_model)
+        screenshot_request = None
+        energy_dashboard = {"enabled": False}
+        if scope is None:
+            energy_dashboard = await async_energy_dashboard_payload(hass, selection_model)
+            # Weather and energy lookups can yield while an admin changes access.
+            if not _still_paired(hass, client_id) or access != access_fields(hass, client_id):
+                return web.json_response({"error": "access_changed"}, status=403)
+            screenshot_request = _diagnostics(hass).pending_for_target(client_id)
+            if screenshot_request and not _is_screenshot_controller(hass, screenshot_request.requester_client_id):
+                screenshot_request = None
 
         return web.json_response(
             {
+                **access,
                 "client_id": client_id,
                 "weather": weather,
                 "entities": entities,
@@ -884,6 +843,13 @@ class CouchMateClientEntitiesView(HomeAssistantView):
         )
 
 
+def _client_entities(hass: HomeAssistant, client_id: str) -> set[str]:
+    areas = client_areas(hass, client_id)
+    if areas is not None:
+        return set(allowed_entities(hass, areas))
+    return set(_effective_client_entity_ids(hass))
+
+
 class CouchMateClientSnapshotView(HomeAssistantView):
     """Serve one selected Home Assistant camera/image to a paired client."""
 
@@ -900,7 +866,7 @@ class CouchMateClientSnapshotView(HomeAssistantView):
         entity_domain = entity_id.split(".", 1)[0]
         if entity_domain not in {"camera", "image"}:
             return web.json_response({"error": "invalid_image_entity"}, status=400)
-        if entity_id not in set(_effective_client_entity_ids(hass)):
+        if entity_id not in _client_entities(hass, client_id):
             return web.json_response({"error": "entity_not_selected"}, status=403)
         entry = er.async_get(hass).async_get(entity_id)
         if entry is not None and entry.disabled:
@@ -936,6 +902,8 @@ class CouchMateClientSnapshotView(HomeAssistantView):
                 headers={"Cache-Control": "no-store"},
             )
 
+        if not _still_paired(hass, client_id) or entity_id not in _client_entities(hass, client_id):
+            return web.json_response({"error": "entity_not_selected"}, status=403)
         return web.Response(
             body=image.content,
             content_type=image.content_type,
@@ -961,7 +929,9 @@ class CouchMateClientStreamView(HomeAssistantView):
         hass = request.app["hass"]
         if not entity_id.startswith("camera."):
             return web.json_response({"error": "invalid_camera"}, status=400)
-        if entity_id not in set(_effective_client_entity_ids(hass)):
+        # HLS segments use a separate HA bearer URL. Only snapshots can
+        # enforce the current profile on every fetch.
+        if client_areas(hass, client_id) is not None or entity_id not in _client_entities(hass, client_id):
             return web.json_response({"error": "entity_not_selected"}, status=403)
         entry = er.async_get(hass).async_get(entity_id)
         if entry is not None and entry.disabled:
@@ -984,6 +954,9 @@ class CouchMateClientStreamView(HomeAssistantView):
                 headers={"Cache-Control": "no-store"},
             )
 
+        if (not _still_paired(hass, client_id) or client_areas(hass, client_id) is not None
+                or entity_id not in _client_entities(hass, client_id)):
+            return web.json_response({"error": "entity_not_selected"}, status=403)
         return web.json_response(
             {
                 "entity_id": entity_id,
@@ -1074,9 +1047,11 @@ class CouchMateClientServiceView(HomeAssistantView):
             service = str(payload.get("service", "")).strip()
             entity_ids = [str(item) for item in payload.get("entity_ids", [])]
             service_data = dict(payload.get("data", {}) or {})
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, AttributeError):
             return web.json_response({"error": "invalid_json"}, status=400)
 
+        if not _still_paired(hass, client_id):
+            return web.json_response({"error": "unauthorized"}, status=401)
         if service not in _ALLOWED_SERVICES.get(domain, set()):
             return web.json_response({"error": "service_not_allowed"}, status=403)
         if domain == "timer":
@@ -1086,6 +1061,10 @@ class CouchMateClientServiceView(HomeAssistantView):
             service_data = validated_data
         if not entity_ids:
             return web.json_response({"error": "missing_entity_ids"}, status=400)
+
+        restricted = client_areas(hass, client_id) is not None
+        if restricted and not valid_room_service_data(domain, service, service_data):
+            return web.json_response({"error": "service_not_allowed"}, status=403)
 
         if domain == "alarm_control_panel":
             # The regular room/device whitelist is not sufficient for a
@@ -1111,7 +1090,7 @@ class CouchMateClientServiceView(HomeAssistantView):
 
         # Use the same effective boundary as the entities endpoint. Anything
         # displayed as a controllable client entity must also be authorized.
-        selected = set(_effective_client_entity_ids(hass))
+        selected = _client_entities(hass, client_id)
         denied = [entity_id for entity_id in entity_ids if entity_id not in selected]
         if denied:
             return web.json_response({"error": "entity_not_selected", "entities": denied}, status=403)
@@ -1139,6 +1118,8 @@ class CouchMateClientServiceView(HomeAssistantView):
                 # Do not echo the message or log an exception traceback.
                 return web.json_response({"error": "alarm_action_failed"}, status=422)
             _LOGGER.exception("CouchMate service call failed for client %s", client_id)
+            if restricted or not _still_paired(hass, client_id) or client_areas(hass, client_id) is not None:
+                return web.json_response({"error": "service_call_failed"}, status=500)
             return web.json_response({"error": "service_call_failed", "message": str(err)}, status=500)
 
         return web.json_response({
@@ -1152,11 +1133,15 @@ class CouchMateClientServiceView(HomeAssistantView):
 
 def _is_screenshot_controller(hass: HomeAssistant, client_id: str) -> bool:
     """Only configuration-authorized clients may request diagnostic images."""
-    return _manager(hass).client_has_capability(client_id, "configuration:write")
+    return (_still_paired(hass, client_id)
+            and client_areas(hass, client_id) is None
+            and _manager(hass).client_has_capability(client_id, "configuration:write"))
 
 
 def _screenshot_target(hass: HomeAssistant, client_id: str) -> dict[str, Any] | None:
     """Return one eligible Apple-TV client without exposing credentials."""
+    if client_areas(hass, client_id) is not None:
+        return None
     client = _manager(hass).client_info(client_id)
     if client is None or "configuration:write" in set(client.get("capabilities", [])):
         return None
@@ -1207,6 +1192,8 @@ class CouchMateClientDiagnosticScreenshotsView(HomeAssistantView):
             return web.json_response({"error": "invalid_json"}, status=400)
         if not target_client_id:
             return web.json_response({"error": "target_client_id_required"}, status=400)
+        if not _is_screenshot_controller(hass, requester_id):
+            return web.json_response({"error": "capability_required"}, status=403)
         if target_client_id == requester_id or _screenshot_target(hass, target_client_id) is None:
             return web.json_response({"error": "target_not_found"}, status=404)
         screenshot_request = _diagnostics(hass).create_screenshot_request(
@@ -1238,7 +1225,7 @@ class CouchMateClientDiagnosticScreenshotResultView(HomeAssistantView):
             request_id,
             requester_id,
         )
-        if screenshot_request is None:
+        if screenshot_request is None or _screenshot_target(hass, screenshot_request.target_client_id) is None:
             return web.json_response({"error": "screenshot_not_found"}, status=404)
         if request.query.get("download") == "1":
             if screenshot_request.status != "ready" or screenshot_request.image_data is None:
@@ -1271,6 +1258,9 @@ class CouchMateClientDiagnosticScreenshotUploadView(HomeAssistantView):
         target_client_id = await _client_id_from_request(request)
         if target_client_id is None:
             return web.json_response({"error": "unauthorized"}, status=401)
+        hass = request.app["hass"]
+        if _screenshot_target(hass, target_client_id) is None:
+            return web.json_response({"error": "capability_required"}, status=403)
         content_type = request.content_type.lower()
         if content_type not in {"image/jpeg", "image/png"}:
             return web.json_response({"error": "unsupported_image"}, status=415)
@@ -1286,7 +1276,13 @@ class CouchMateClientDiagnosticScreenshotUploadView(HomeAssistantView):
         )
         if not signature_is_valid:
             return web.json_response({"error": "invalid_image"}, status=422)
-        screenshot_request = _diagnostics(request.app["hass"]).complete_screenshot_request(
+        if _screenshot_target(hass, target_client_id) is None:
+            return web.json_response({"error": "capability_required"}, status=403)
+        pending = _diagnostics(hass).pending_for_target(target_client_id)
+        if (pending is None or pending.request_id != request_id
+                or not _is_screenshot_controller(hass, pending.requester_client_id)):
+            return web.json_response({"error": "screenshot_not_found"}, status=404)
+        screenshot_request = _diagnostics(hass).complete_screenshot_request(
             request_id,
             target_client_id,
             image_data,

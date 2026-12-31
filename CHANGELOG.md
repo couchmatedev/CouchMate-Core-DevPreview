@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.0-beta.18 · Raumrechte
+
+- Lege pro Profil fest, welche Räume die zugewiesenen Geräte sehen und steuern dürfen. Bestehende Profile behalten ihre bisherigen Freigaben, Layouts und Gerätezuordnungen.
+- Erteile einem vertrauenswürdigen iPhone unter **Apple TVs & Design** das Recht **Raumrechte verwalten**. Auf dem iPhone kannst du Profile erstellen, Räume freigeben und Geräte zuweisen. Bei neuen Kopplungen kannst du bereits beim Freigeben das Profil festlegen.
+- Verwende den bestehenden Integrationseintrag und starte Home Assistant nach dem Update neu. Die [Anleitung](README.md#raumrechte-pro-profil) beschreibt die Einrichtung mit iOS 1.1 (10) und tvOS 1.1 (27) sowie die Grenzen eingeschränkter Profile.
+
+## 1.4.0-beta.17 · Lichtfavoriten
+
+- Der Konfigurator schlägt pro neuem Raum bis zu drei passende Lichtfunktionen vor. Die Vorschau zeigt die Gründe und lässt sich vor der Freigabe anpassen.
+- Vorhandene Räume und Profile bleiben unberührt. Die Freigabe umfasst nur die bestätigten Funktionen. Andere Funktionen desselben Geräts und automatische Mediaplayer bleiben in diesen neuen Räumen außen vor.
+- Der Core kombiniert Vorgaben und persönliche Reihenfolgen raumweise. Verwende dazu CouchMate für tvOS 1.1 (26) oder neuer.
+- Für das Update die bestehende Installation aktualisieren und Home Assistant neu starten. Den Integrationseintrag beibehalten.
+
 ## 1.4.0-beta.16 · Kunstmodus und gemeinsamer Hero-Glow
 
 - **Kunstmodus** – Lade auf iPhone oder iPad bis zu 30 eigene Fotos pro Profil hoch und zeige sie auf Apple TV an. Die Galerie bleibt von den Raumhintergründen getrennt. Der Core richtet Bilder aus, entfernt EXIF-Daten und speichert JPEGs mit höchstens 3840 × 2160 Pixeln im ursprünglichen Seitenverhältnis.

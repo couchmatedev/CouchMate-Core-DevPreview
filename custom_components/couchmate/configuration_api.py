@@ -28,11 +28,13 @@ from .backgrounds import (
 from .configuration import ConfigurationManager, ConflictError, NotFoundError, ValidationError
 from .const import BACKGROUND_MANAGER, CONFIGURATION_MANAGER, DOMAIN, PAIRING_MANAGER
 from .pairing import PairingManager, PairingSession, PairingStatus
+from .room_access import access_fields, client_areas
+from .room_layout import RoomLayout
 
 _VARIANTS = {VARIANT_THUMBNAIL, VARIANT_1080P, VARIANT_2160P}
 _REVISION_RE = re.compile(r"^[a-f0-9]{64}$")
 _PAIRING_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
-_CLIENT_REPRESENTATION_VERSION = 2
+_CLIENT_REPRESENTATION_VERSION = 3
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -104,7 +106,12 @@ async def _client_id(request: web.Request) -> str | None:
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not token:
         return None
-    return await _pairing(request.app["hass"]).async_validate_client_token(token)
+    hass = request.app["hass"]
+    pairing = hass.data.get(DOMAIN, {}).get(PAIRING_MANAGER)
+    if pairing is None:
+        return None
+    client_id = await pairing.async_validate_client_token(token)
+    return client_id if hass.data.get(DOMAIN, {}).get(PAIRING_MANAGER) is pairing else None
 
 
 async def _json_body(request: web.Request) -> dict[str, Any]:
@@ -118,6 +125,8 @@ async def _json_body(request: web.Request) -> dict[str, Any]:
 
 
 def _operation_error(error: Exception) -> web.Response:
+    if isinstance(error, PermissionError):
+        return _error("room_access_denied", 403)
     if isinstance(error, ConflictError):
         return _error("revision_conflict", 409, str(error), current_revision=error.current_revision)
     if isinstance(error, NotFoundError):
@@ -159,6 +168,24 @@ def _allowed_area_ids(hass) -> set[str]:
         if area_id:
             allowed.add(str(area_id))
     return allowed.intersection(map(str, ar.async_get(hass).areas))
+
+
+def _client_background_areas(hass, client_id: str) -> set[str]:
+    allowed = _allowed_area_ids(hass)
+    areas = client_areas(hass, client_id)
+    return allowed if areas is None else allowed.intersection(areas)
+
+
+def _expected_revision(manager, body: dict, key: str = "expected_revision") -> int:
+    # Validate before authorization-dependent transformations AND in the
+    # manager's write lock. Guessing a future revision cannot bypass revocation.
+    expected = body.get(key)
+    if type(expected) is not int or expected < 0:
+        raise ValidationError("must be a non-negative integer", path=key)
+    current = manager.snapshot()["revision"]
+    if current != expected:
+        raise ConflictError(expected, current)
+    return expected
 
 
 def _area_id(room_key: str) -> str:
@@ -277,9 +304,24 @@ def _client_response(request: web.Request, client_id: str) -> web.Response:
     document = manager.snapshot()
     effective = manager.client_snapshot(client_id)
     profile = effective["profile"]
-    allowed_area_ids = _allowed_area_ids(hass)
-    authorization_scope = "\0".join(sorted(allowed_area_ids))
-    client = _pairing(hass).client_info(client_id) or {"client_id": client_id}
+    allowed_area_ids = _client_background_areas(hass, client_id)
+    scope = RoomLayout.for_client(hass, client_id)
+    fields = access_fields(hass, client_id)
+    if scope is not None:
+        profile = {
+            "id": profile["id"], "name": profile["name"], "revision": profile["revision"],
+            "settings": scope.settings(profile["settings"]),
+            "dashboard_layout": scope.layout(profile["dashboard_layout"]),
+        }
+    # Legacy, free-form home settings can refer to unrelated rooms.
+    home = (_public_home(effective["home"], allowed_area_ids) if scope is None else
+            {"rooms": {}, "room_order": profile["dashboard_layout"]["room_order"]})
+    authorization_scope = json.dumps([
+        client_id, sorted(allowed_area_ids), fields, scope.entities if scope else {}
+    ], sort_keys=True)
+    client = _pairing(hass).client_info(client_id)
+    if client is None:
+        return _error("unauthorized", 401)
     client_device_name = str(client.get("device_name", "Apple TV"))
     etag_value = hashlib.sha256(
         (
@@ -293,6 +335,7 @@ def _client_response(request: web.Request, client_id: str) -> web.Response:
     if _etag_matches(request.headers.get("If-None-Match"), etag):
         return web.Response(status=304, headers=headers)
     return web.json_response({
+        **fields,
         "schema_version": document["schema_version"],
         "revision": document["revision"],
         "sync_token": effective["sync_token"],
@@ -302,15 +345,15 @@ def _client_response(request: web.Request, client_id: str) -> web.Response:
             "created_at": client.get("created_at"),
             "last_seen": client.get("last_seen"),
             "assigned_profile_id": effective["assignment"]["profile_id"],
-            "capabilities": client.get("capabilities", []),
+            "capabilities": [
+                *client.get("capabilities", []),
+                *(["room-access:manage"] if manager.manages_rooms(client_id) else []),
+            ],
         },
-        "home": _public_home(effective["home"], allowed_area_ids),
+        "home": home,
         "backgrounds": _public_client_backgrounds(hass, allowed_area_ids),
         "profile": profile,
-        "available_profiles": [
-            {"id": item["id"], "name": item["name"], "revision": item["revision"]}
-            for item in manager.list_profiles()
-        ],
+        "available_profiles": [{key: profile[key] for key in ("id", "name", "revision")}],
     }, headers=headers)
 
 
@@ -330,10 +373,13 @@ class V2ClientProfilesView(HomeAssistantView):
     requires_auth = False
 
     async def get(self, request):
-        if await _client_id(request) is None:
+        client_id = await _client_id(request)
+        if client_id is None:
             return _error("unauthorized", 401)
-        profiles = _configuration(request.app["hass"]).list_profiles()
-        return web.json_response({"profiles": [{"id": p["id"], "name": p["name"], "revision": p["revision"]} for p in profiles]})
+        profile = _configuration(request.app["hass"]).client_snapshot(client_id)["profile"]
+        return _no_store(web.json_response({"profiles": [
+            {key: profile[key] for key in ("id", "name", "revision")}
+        ]}))
 
 
 class V2ClientProfileView(HomeAssistantView):
@@ -342,20 +388,10 @@ class V2ClientProfileView(HomeAssistantView):
     requires_auth = False
 
     async def put(self, request):
-        client_id = await _client_id(request)
-        if client_id is None:
+        if await _client_id(request) is None:
             return _error("unauthorized", 401)
-        hass = request.app["hass"]
-        if not _pairing(hass).client_has_capability(client_id, "configuration:write"):
-            return _error("capability_required", 403)
-        try:
-            body = await _json_body(request)
-            await _configuration(hass).async_assign_profile(
-                client_id, body.get("profile_id"), body.get("expected_revision")
-            )
-            return _client_response(request, client_id)
-        except Exception as err:  # noqa: BLE001
-            return _operation_error(err)
+        # A layout writer must never be able to choose another identity.
+        return _error("room_manager_required", 403)
 
 
 class V2ClientSettingsView(HomeAssistantView):
@@ -372,12 +408,36 @@ class V2ClientSettingsView(HomeAssistantView):
             return _error("capability_required", 403)
         try:
             body = await _json_body(request)
-            await _configuration(hass).async_update_assigned_profile_settings(
-                client_id, body.get("settings"), body.get("expected_revision")
-            )
+            if not _pairing(hass).client_has_capability(client_id, "configuration:write"):
+                return _error("unauthorized", 401)
+            manager = _configuration(hass)
+            settings = body.get("settings")
+            expected = _expected_revision(manager, body)
+            if set(body) != {"expected_revision", "settings"}:
+                raise ValidationError("unsupported fields", path="settings")
+            scope = RoomLayout.for_client(hass, client_id)
+            if scope is not None:
+                saved = manager.client_snapshot(client_id)["profile"]["settings"]
+                settings = scope.merge_settings(saved, settings)
+            await manager.async_update_assigned_profile_settings(client_id, settings, expected)
+            if not _pairing(hass).client_has_capability(client_id, "configuration:write"):
+                return _error("unauthorized", 401)
             return _client_response(request, client_id)
         except Exception as err:  # noqa: BLE001
             return _operation_error(err)
+
+
+def _layout_writer(hass, manager, client_id: str) -> bool:
+    return hass.data.get(DOMAIN, {}).get(CONFIGURATION_MANAGER) is manager and any(
+        _pairing(hass).client_has_capability(client_id, capability)
+        for capability in ("dashboard:write", "configuration:write")
+    )
+
+
+def _client_layout(hass, client_id: str) -> dict:
+    layout = _configuration(hass).client_dashboard_layout(client_id)
+    scope = RoomLayout.for_client(hass, client_id)
+    return scope.layout(layout) if scope is not None else layout
 
 
 class V2ClientDashboardLayoutView(HomeAssistantView):
@@ -392,7 +452,7 @@ class V2ClientDashboardLayoutView(HomeAssistantView):
         if client_id is None:
             return _no_store(_error("unauthorized", 401))
         return _no_store(web.json_response(
-            _configuration(request.app["hass"]).client_dashboard_layout(client_id)
+            _client_layout(request.app["hass"], client_id)
         ))
 
     async def put(self, request):
@@ -400,22 +460,28 @@ class V2ClientDashboardLayoutView(HomeAssistantView):
         if client_id is None:
             return _no_store(_error("unauthorized", 401))
         hass = request.app["hass"]
-        if not any(
-            _pairing(hass).client_has_capability(client_id, capability)
-            for capability in ("dashboard:write", "configuration:write")
-        ):
-            return _no_store(_error("capability_required", 403, capability="dashboard:write"))
         manager = _configuration(hass)
+        if not _layout_writer(hass, manager, client_id):
+            return _no_store(_error("capability_required", 403, capability="dashboard:write"))
         try:
-            layout = await manager.async_update_client_dashboard_layout(
-                client_id, await _json_body(request)
-            )
-            return _no_store(web.json_response(layout))
+            body = await _json_body(request)
+            if not _layout_writer(hass, manager, client_id):
+                return _no_store(_error("unauthorized", 401))
+            _expected_revision(manager, body, "base_revision")
+            scope = RoomLayout.for_client(hass, client_id)
+            if scope is not None:
+                body = scope.merge_order(manager.client_dashboard_layout(client_id), body)
+            await manager.async_update_client_dashboard_layout(client_id, body)
+            if not _layout_writer(hass, manager, client_id):
+                return _no_store(_error("unauthorized", 401))
+            return _no_store(web.json_response(_client_layout(hass, client_id)))
         except ConflictError as err:
+            if not _layout_writer(hass, manager, client_id):
+                return _no_store(_error("unauthorized", 401))
             return _no_store(_error(
                 "revision_conflict", 409, str(err),
                 current_revision=err.current_revision,
-                layout=manager.client_dashboard_layout(client_id),
+                layout=_client_layout(hass, client_id),
             ))
         except Exception as err:  # noqa: BLE001
             return _no_store(_operation_error(err))
@@ -441,18 +507,20 @@ class V2ClientHeroGlowView(HomeAssistantView):
         if client_id is None:
             return _no_store(_error("unauthorized", 401))
         hass = request.app["hass"]
-        if not any(
-            _pairing(hass).client_has_capability(client_id, capability)
-            for capability in ("dashboard:write", "configuration:write")
-        ):
-            return _no_store(_error("capability_required", 403, capability="dashboard:write"))
         manager = _configuration(hass)
+        if not _layout_writer(hass, manager, client_id):
+            return _no_store(_error("capability_required", 403, capability="dashboard:write"))
         try:
-            glow = await manager.async_update_client_hero_glow(
-                client_id, await _json_body(request)
-            )
+            body = await _json_body(request)
+            if not _layout_writer(hass, manager, client_id):
+                return _no_store(_error("unauthorized", 401))
+            glow = await manager.async_update_client_hero_glow(client_id, body)
+            if not _layout_writer(hass, manager, client_id):
+                return _no_store(_error("unauthorized", 401))
             return _no_store(web.json_response(glow))
         except ConflictError as err:
+            if not _layout_writer(hass, manager, client_id):
+                return _no_store(_error("unauthorized", 401))
             return _no_store(_error(
                 "revision_conflict", 409, str(err),
                 current_revision=err.current_revision,
@@ -559,7 +627,9 @@ async def _background_upload(
     )
 
 
-async def _store_background(request: web.Request, area_id: str) -> web.Response:
+async def _store_background(
+    request: web.Request, area_id: str, *, client_id: str | None = None
+) -> web.Response:
     hass = request.app["hass"]
     if ar.async_get(hass).async_get_area(area_id) is None:
         return _error("not_found", 404)
@@ -568,6 +638,12 @@ async def _store_background(request: web.Request, area_id: str) -> web.Response:
         if isinstance(upload, web.Response):
             return upload
         payload, focal_x, focal_y, include_4k, content_type = upload
+        expected = None
+        if client_id is not None:
+            if (not _pairing(hass).client_has_capability(client_id, "backgrounds:write")
+                    or area_id not in _client_background_areas(hass, client_id)):
+                return _error("not_found", 404)
+            expected = _configuration(hass).snapshot()["revision"]
         metadata = await _backgrounds(hass).async_store_background(
             area_id,
             payload,
@@ -575,9 +651,10 @@ async def _store_background(request: web.Request, area_id: str) -> web.Response:
             focal_y=focal_y,
             include_4k=include_4k,
             content_type=content_type,
+            expected_revision=expected,
         )
         return web.json_response(
-            {"background": _public_background(area_id, metadata, admin=True)}
+            {"background": _public_background(area_id, metadata, admin=client_id is None)}
         )
     except Exception as err:  # noqa: BLE001
         return _operation_error(err)
@@ -617,18 +694,19 @@ class V2ClientBackgroundView(HomeAssistantView):
         revision: str,
         variant: str,
     ):
-        if await _client_id(request) is None:
+        client_id = await _client_id(request)
+        if client_id is None:
             return _error("unauthorized", 401)
         hass = request.app["hass"]
         metadata = _backgrounds(hass).effective_background_for_area(area_id)
         if (
-            area_id not in _allowed_area_ids(hass)
+            area_id not in _client_background_areas(hass, client_id)
             or variant not in _VARIANTS
             or _revision(metadata) != revision
         ):
             return _error("not_found", 404)
         return _effective_area_file_response(
-            request, area_id, variant, immutable=True
+            request, area_id, variant, immutable=False
         )
 
 
@@ -644,9 +722,9 @@ class V2ClientBackgroundMutationView(HomeAssistantView):
         hass = request.app["hass"]
         if not _pairing(hass).client_has_capability(client_id, "backgrounds:write"):
             return _error("capability_required", 403)
-        if area_id not in _allowed_area_ids(hass):
+        if area_id not in _client_background_areas(hass, client_id):
             return _error("not_found", 404)
-        return await _store_background(request, area_id)
+        return await _store_background(request, area_id, client_id=client_id)
 
     async def delete(self, request, area_id: str):
         client_id = await _client_id(request)
@@ -655,10 +733,101 @@ class V2ClientBackgroundMutationView(HomeAssistantView):
         hass = request.app["hass"]
         if not _pairing(hass).client_has_capability(client_id, "backgrounds:write"):
             return _error("capability_required", 403)
-        if area_id not in _allowed_area_ids(hass):
+        if area_id not in _client_background_areas(hass, client_id):
             return _error("not_found", 404)
-        await _backgrounds(hass).async_remove_background(area_id)
+        try:
+            await _backgrounds(hass).async_remove_background(
+                area_id, expected_revision=_configuration(hass).snapshot()["revision"]
+            )
+        except ConflictError as err:
+            return _operation_error(err)
         return web.json_response({"success": True})
+
+
+def _checked_areas(hass, body: dict) -> list[str] | None:
+    areas = body["allowed_area_ids"]
+    if areas is not None:
+        registry = ar.async_get(hass).areas
+        if not isinstance(areas, list) or not all(isinstance(a, str) and a in registry for a in areas):
+            raise ValidationError("must contain registered Home Assistant areas", path="allowed_area_ids")
+    return areas
+
+
+def _management_response(hass, client_id: str) -> web.Response:
+    """Expose just enough for the native editor. No settings, keys or images."""
+    manager = _configuration(hass)
+    if not manager.manages_rooms(client_id) or not _pairing(hass).client_info(client_id):
+        return _no_store(web.json_response({"access_revoked": True}))
+    document = manager.snapshot()
+    return _no_store(web.json_response({
+        "revision": document["revision"],
+        "profiles": [
+            {"id": p["id"], "name": p["name"], "allowed_area_ids": p.get("allowed_area_ids")}
+            for p in manager.list_profiles()
+        ],
+        "areas": [
+            {"id": a.id, "name": a.name}
+            for a in sorted(ar.async_get(hass).areas.values(), key=lambda a: a.name.casefold())
+        ],
+        "clients": [
+            {"client_id": c["client_id"], "device_name": c["device_name"],
+             "profile_id": document["client_assignments"].get(c["client_id"], "default"),
+             "can_manage_room_access": manager.manages_rooms(c["client_id"])}
+            for c in _pairing(hass).list_clients()
+        ],
+    }))
+
+
+class V2ClientRoomAccessView(HomeAssistantView):
+    """Delegation is never requested during pairing or granted by this endpoint."""
+    url = "/api/couchmate/v2/client/room-access"
+    name = "api:couchmate:v2:client:room_access"
+    requires_auth = False
+
+    async def get(self, request):
+        client_id = await _client_id(request)
+        if client_id is None:
+            return _error("unauthorized", 401)
+        hass = request.app["hass"]
+        if not _configuration(hass).manages_rooms(client_id):
+            return _error("room_manager_required", 403)
+        return _management_response(hass, client_id)
+
+    async def put(self, request):
+        client_id = await _client_id(request)
+        if client_id is None:
+            return _error("unauthorized", 401)
+        hass = request.app["hass"]
+        manager = _configuration(hass)
+        if not manager.manages_rooms(client_id):
+            return _error("room_manager_required", 403)
+        try:
+            body = await _json_body(request)
+            if (manager is not _configuration(hass) or not manager.manages_rooms(client_id)
+                    or not _pairing(hass).client_info(client_id)):
+                return _error("room_manager_required", 403)
+            revision = _expected_revision(manager, body)
+            fields = set(body) - {"expected_revision"}
+            if fields == {"profile_id", "allowed_area_ids"}:
+                await manager.async_update_profile(
+                    body["profile_id"], allowed_area_ids=_checked_areas(hass, body),
+                    expected_revision=revision,
+                )
+            elif fields == {"name", "allowed_area_ids"}:
+                await manager.async_create_profile(
+                    body["name"], allowed_area_ids=_checked_areas(hass, body),
+                    expected_revision=revision,
+                )
+            elif fields == {"client_id", "profile_id"}:
+                target = body["client_id"]
+                if not isinstance(target, str) or not _pairing(hass).client_info(target):
+                    return _error("not_found", 404)
+                await manager.async_assign_profile(target, body["profile_id"], revision)
+            else:
+                return _error("invalid_room_access_update", 400)
+            return _management_response(hass, client_id)
+        except Exception as err:  # noqa: BLE001
+            return _operation_error(err)
 
 
 def _admin_snapshot(hass) -> dict[str, Any]:
@@ -699,6 +868,7 @@ def _admin_snapshot(hass) -> dict[str, Any]:
     for client in _pairing(hass).list_clients():
         item = deepcopy(client)
         item["profile_id"] = assignments.get(client["client_id"], "default")
+        item["can_manage_room_access"] = manager.manages_rooms(client["client_id"])
         clients.append(item)
     return {
         "schema_version": document["schema_version"],
@@ -750,7 +920,10 @@ class V2AdminPairingApproveView(HomeAssistantView):
             return _no_store(error)
         if session is None:
             return _no_store(_error("pairing_not_found", 404))
-        approved = _pairing(request.app["hass"]).approve(session.code)
+        profile_id = request.query.get("profile_id")
+        if profile_id is not None and profile_id not in _configuration(request.app["hass"]).snapshot()["profiles"]:
+            return _error("not_found", 404)
+        approved = _pairing(request.app["hass"]).approve(session.code, profile_id=profile_id)
         if approved is None or approved.status != PairingStatus.APPROVED:
             return _no_store(_error("pairing_not_pending", 409))
         persistent_notification.async_dismiss(
@@ -805,7 +978,7 @@ class V2AdminConfigurationView(HomeAssistantView):
         denied = _require_admin(request)
         if denied is not None:
             return denied
-        return web.json_response(_admin_snapshot(request.app["hass"]))
+        return _no_store(web.json_response(_admin_snapshot(request.app["hass"])))
 
     async def put(self, request):
         denied = _require_admin(request)
@@ -816,7 +989,7 @@ class V2AdminConfigurationView(HomeAssistantView):
             await _configuration(request.app["hass"]).async_set_home(
                 body.get("home"), body.get("expected_revision")
             )
-            return web.json_response(_admin_snapshot(request.app["hass"]))
+            return _no_store(web.json_response(_admin_snapshot(request.app["hass"])))
         except Exception as err:  # noqa: BLE001
             return _operation_error(err)
 
@@ -832,8 +1005,14 @@ class V2AdminProfilesView(HomeAssistantView):
             return denied
         try:
             body = await _json_body(request)
-            profile = await _configuration(request.app["hass"]).async_create_profile(
-                body.get("name"), body.get("copy_from_profile_id"), body.get("expected_revision")
+            hass = request.app["hass"]
+            manager = _configuration(hass)
+            kwargs = {}
+            if "allowed_area_ids" in body:
+                _expected_revision(manager, body)
+                kwargs["allowed_area_ids"] = _checked_areas(hass, body)
+            profile = await manager.async_create_profile(
+                body.get("name"), body.get("copy_from_profile_id"), body.get("expected_revision"), **kwargs
             )
             return web.json_response({"profile": profile}, status=201)
         except Exception as err:  # noqa: BLE001
@@ -851,12 +1030,18 @@ class V2AdminProfileView(HomeAssistantView):
             return denied
         try:
             body = await _json_body(request)
-            profile = await _configuration(request.app["hass"]).async_update_profile(
-                profile_id,
-                name=body.get("name"),
-                settings=body.get("settings"),
-                expected_revision=body.get("expected_revision"),
-            )
+            hass = request.app["hass"]
+            manager = _configuration(hass)
+            if "allowed_area_ids" in body:
+                profile = await manager.async_update_profile(
+                    profile_id, name=body.get("name"), settings=body.get("settings"),
+                    allowed_area_ids=_checked_areas(hass, body), expected_revision=_expected_revision(manager, body),
+                )
+            else:
+                profile = await manager.async_update_profile(
+                    profile_id, name=body.get("name"), settings=body.get("settings"),
+                    expected_revision=body.get("expected_revision"),
+                )
             return web.json_response({"profile": profile})
         except Exception as err:  # noqa: BLE001
             return _operation_error(err)
@@ -910,6 +1095,18 @@ class V2AdminClientView(HomeAssistantView):
             return denied
         try:
             body = await _json_body(request)
+            if "can_manage_room_access" in body:
+                hass = request.app["hass"]
+                client = _pairing(hass).client_info(client_id)
+                if client is None:
+                    return _error("not_found", 404)
+                if "configuration:write" not in client.get("capabilities", ()):
+                    return _error("companion_required", 403)
+                manager = _configuration(hass)
+                await manager.async_set_room_manager(
+                    client_id, body["can_manage_room_access"], _expected_revision(manager, body)
+                )
+                return _no_store(web.json_response({"success": True}))
             client = await _pairing(request.app["hass"]).async_rename_client(
                 client_id,
                 body.get("device_name", ""),
@@ -917,6 +1114,8 @@ class V2AdminClientView(HomeAssistantView):
             if client is None:
                 return _error("not_found", 404)
             return web.json_response({"success": True, "client": client})
+        except ValidationError as err:
+            return _operation_error(err)
         except ValueError:
             return _error("device_name_required", 400)
         except Exception as err:  # noqa: BLE001
@@ -1020,6 +1219,7 @@ async def async_setup_configuration_api(hass) -> None:
     """Register endpoints without altering any existing CouchMate route."""
     for view in (
         V2ClientConfigurationView(),
+        V2ClientRoomAccessView(),
         V2ClientProfilesView(),
         V2ClientProfileView(),
         V2ClientSettingsView(),
