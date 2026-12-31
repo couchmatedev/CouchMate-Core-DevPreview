@@ -1102,6 +1102,25 @@ class ConfigurationManager:
             await self._commit(candidate)
             return True
 
+    async def async_update_studio_room(self, profile_id, area_id, layout, expected_revision) -> int:
+        """An HA administrator can change one board, never the profile's grants."""
+        from .room_layout import RoomLayout
+        await self.async_initialize()
+        pid = _require_identifier(profile_id, field="profile_id")
+        area = _require_identifier(area_id, field="area_id")
+        async with self._lock:
+            self._check_revision(_require_revision(expected_revision))
+            candidate = deepcopy(self._data)
+            profile = candidate["profiles"].get(pid)
+            if profile is None:
+                raise NotFoundError("profile", pid)
+            scope = RoomLayout.for_studio_profile(self._hass, profile)
+            scope.change_studio_room(profile["settings"], area, deepcopy(layout))
+            if candidate != self._data:
+                profile["revision"] += 1
+                await self._commit(candidate)
+            return self._data["revision"]
+
     async def async_update_assigned_profile_settings(
         self,
         client_id: str,

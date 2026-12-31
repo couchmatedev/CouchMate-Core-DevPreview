@@ -134,6 +134,20 @@ class RoomLayout:
         return cls(areas, entities, runtime=hass.data[DOMAIN])
 
     @classmethod
+    def for_studio_profile(cls, hass, profile):
+        """Use the same room and camera projection as an assigned device."""
+        from .room_entities import _room_entities
+        allowed = profile.get("allowed_area_ids")
+        cameras = profile.get("allowed_camera_ids")
+        if allowed is None and cameras is None:
+            return cls.unrestricted_studio(hass)
+        areas = frozenset(ar.async_get(hass).areas)
+        if allowed is not None:
+            areas = areas.intersection(allowed)
+        entities = _room_entities(hass, areas, None if cameras is None else frozenset(cameras))
+        return cls(areas, entities, runtime=hass.data[DOMAIN])
+
+    @classmethod
     def unrestricted_studio(cls, hass):
         """Only regular room selections may be placed, never security-only cameras."""
         from .room_entities import _effective_client_entity_ids, entity_area
@@ -176,6 +190,20 @@ class RoomLayout:
             for area, layout in layouts.items()
             if area in self.studio_areas and _studio_shape(layout)
         }
+
+    def change_studio_room(self, settings, area, layout):
+        """Edit just this area, including reserved cells, in a private copy."""
+        if area not in self.studio_areas:
+            raise PermissionError("outside profile scope")
+        companion = settings.setdefault("companion", {})
+        if not isinstance(companion, dict) or not isinstance(companion.setdefault(_STUDIO, {}), dict):
+            raise ValidationError("invalid studio settings", path="settings.companion")
+        layouts = companion[_STUDIO]
+        if layout is None:
+            layouts.pop(area, None)
+        else:
+            self._merge_studio(area, layout, layouts.get(area))
+            layouts[area] = layout
 
     def _merge_studio(self, area, layout, previous):
         if not _studio_shape(layout, placeholders=True):

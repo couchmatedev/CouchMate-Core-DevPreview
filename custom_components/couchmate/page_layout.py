@@ -135,7 +135,7 @@ h3 { font-size: 19px; margin: 0; }
 }
 @media (max-width: 1200px) {
   .top { flex-direction: column; gap: 22px; }
-  .top-actions { width: 100%; flex-direction: row; align-items: center; justify-content: space-between; }
+  .top-actions { width: 100%; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; }
 }
 @media (max-width: 840px) {
   .wrap { padding: 26px 18px 70px; }
@@ -146,6 +146,7 @@ h3 { font-size: 19px; margin: 0; }
 @media (max-width: 760px) {
   .top { position: static; }
   .top-actions { flex-direction: column; align-items: stretch; gap: 12px; }
+  .nav:has([data-core-section="studio"]) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .nav a { flex: 1; min-width: 0; padding: 11px 6px; white-space: normal; overflow-wrap: anywhere; }
 }
 @media (max-width: 390px) {
@@ -314,6 +315,7 @@ function loadCorePage(_,apply) {
 
 _PAGES = {
     "configurator": ("Geräte & Funktionen", "Räume, Quellen und Funktionen"),
+    "studio": ("TV-Studio", "Das Layout für jeden Raum auf dem Apple TV gestalten."),
     "flow": ("Flow-Leiste", "Vorschläge und eigene Inhalte unter der Hero Card"),
     "management": (
         "Apple TVs & Design",
@@ -330,8 +332,8 @@ def render_page(document: str, section: str, *, companion: bool = False) -> str:
         + (' aria-current="page"' if key == section else "")
         + f'>{escape(label)}</a>'
         for key, (label, _) in _PAGES.items()
-        if not companion or key != "management"
-        for href in ["/couchmate/configurator?section=flow" if key == "flow" else f"/couchmate/{key}"]
+        if not companion or key in ("configurator", "flow")
+        for href in [f"/couchmate/configurator?section={key}" if key in ("flow", "studio") else f"/couchmate/{key}"]
     )
     action = (
         '<button id="save" class="primary" type="button" disabled>Auswahl speichern</button>'

@@ -1088,6 +1088,157 @@ class V2AdminPairingRejectView(HomeAssistantView):
         )
 
 
+def _admin_studio_scope(hass, document, pid):
+    profile = document["profiles"].get(pid)
+    if profile is None:
+        raise NotFoundError("profile", pid)
+    return profile, RoomLayout.for_studio_profile(hass, profile)
+
+
+async def _studio_global_cards(hass, scope, selection):
+    from .security_dashboard import normalize_security_dashboard
+
+    data = {}
+    eid = hass.data[DOMAIN].get("weather_entity") or next(
+        (key for key in scope.entities if key.startswith("weather.")), None
+    )
+    weather = hass.states.get(eid) if eid else next(
+        (s for s in getattr(hass.states, "async_all", lambda _: [])("weather")
+         if s.state not in ("unknown", "unavailable")), None
+    )
+    if weather is not None:
+        from .api import _weather_forecasts
+        data["weather"] = {"state": weather.state, "attributes": {
+            "temperature": weather.attributes.get("temperature"),
+        }}
+        data["weather"].update(await _weather_forecasts(
+            hass, weather.entity_id, weather.attributes.get("supported_features")
+        ))
+    security = normalize_security_dashboard(selection.get("security_dashboard"), er.async_get(hass), hass.states)
+    if security["enabled"]:
+        def states(kind):
+            return [{"state": state.state} for key in security[kind]
+                    if (state := hass.states.get(key)) is not None]
+
+        data["security_dashboard"] = {
+            "enabled": True, "contacts": states("contact_entity_ids"),
+            "alarms": states("alarm_entity_ids"), "camera_count": len(security["camera_entity_ids"]),
+        }
+    return data
+
+
+class V2AdminStudioView(HomeAssistantView):
+    """The browser edits the same per-profile board as the native apps."""
+
+    url = "/api/couchmate/v2/admin/studio"
+    name = "api:couchmate:v2:admin:studio"
+    requires_auth = True
+
+    async def get(self, request):
+        if (error := _require_admin(request)) is not None:
+            return error
+        from .energy_dashboard import async_energy_dashboard_payload
+        from .room_entities import room_attributes
+
+        hass = request.app["hass"]
+        manager = _configuration(hass)
+        pid = request.query.get("profile_id", DEFAULT_PROFILE_ID)
+        try:
+            document = manager.snapshot()
+            profile, scope = _admin_studio_scope(hass, document, pid)
+            data = {}
+            if not scope.restricted:
+                selection = deepcopy(hass.data[DOMAIN].get("selection_model") or {})
+                data = await _studio_global_cards(hass, scope, selection)
+                energy = await async_energy_dashboard_payload(hass, selection)
+                # Reports can yield during a change of permissions or selection.
+                if (manager is not _configuration(hass) or _require_admin(request) is not None
+                        or selection != (hass.data[DOMAIN].get("selection_model") or {})):
+                    return _error("selection_changed", 409)
+                _expected_revision(manager, {"expected_revision": document["revision"]})
+                profile, scope = _admin_studio_scope(hass, document, pid)
+                data["energy_dashboard"] = {key: energy[key] for key in
+                    ("enabled", "totals", "unit", "hourly", "current_power_w") if key in energy}
+            registry = ar.async_get(hass)
+            rooms = {}
+            for area in sorted(scope.studio_areas):
+                if (entry := registry.async_get_area(area)) is not None:
+                    rooms[area] = {"id": area, "name": entry.name, "entities": []}
+            for eid, area in sorted(scope.entities.items()):
+                if area not in rooms or (state := hass.states.get(eid)) is None:
+                    continue
+                attrs = state.attributes
+                rooms[area]["entities"].append({
+                    "entity_id": eid, "name": attrs.get("friendly_name") or eid,
+                    "state": state.state, "attributes": room_attributes(eid, attrs),
+                })
+            settings = scope.settings(profile["settings"])
+            companion = settings.get("companion")
+            return _no_store(web.json_response({
+                **data, "revision": document["revision"], "profile_id": pid,
+                "profiles": [{"id": item["id"], "name": item["name"]} for item in manager.list_profiles()],
+                "rooms": list(rooms.values()),
+                "layouts": companion.get("studio_layouts", {}) if isinstance(companion, dict) else {},
+            }))
+        except Exception as err:
+            return _operation_error(err)
+
+    async def post(self, request):
+        if (error := _require_admin(request)) is not None:
+            return error
+        try:
+            body = await _json_body(request)
+            if set(body) != {"expected_revision", "profile_id", "area_id", "layout"}:
+                raise ValidationError("expected one room layout", path="layout")
+            manager = _configuration(request.app["hass"])
+            revision = await manager.async_update_studio_room(
+                body["profile_id"], body["area_id"], body["layout"], _expected_revision(manager, body)
+            )
+            return _no_store(web.json_response({"success": True, "revision": revision}))
+        except Exception as err:
+            return _operation_error(err)
+
+
+class V2AdminStudioCameraView(HomeAssistantView):
+    """Never put a camera token or a private HA media URL into a layout."""
+
+    url = "/api/couchmate/v2/admin/studio/camera"
+    name = "api:couchmate:v2:admin:studio:camera"
+    requires_auth = True
+
+    async def get(self, request):
+        if (error := _require_admin(request)) is not None:
+            return error
+        hass = request.app["hass"]
+        pid = request.query.get("profile_id", DEFAULT_PROFILE_ID)
+        area, eid = request.query.get("area_id"), request.query.get("entity_id", "")
+
+        def allowed():
+            profile = _configuration(hass).snapshot()["profiles"].get(pid)
+            if profile is None or not area or not eid.startswith(("camera.", "image.")):
+                return False
+            scope = RoomLayout.for_studio_profile(hass, profile)
+            return area in scope.studio_areas and scope.entities.get(eid) == area
+
+        if not allowed():
+            return _error("camera_unavailable", 403)
+        try:
+            if eid.startswith("camera."):
+                from homeassistant.components.camera import async_get_image
+                image = await async_get_image(hass, eid, timeout=10, width=960, height=540)
+            else:
+                from homeassistant.components.image import async_get_image
+                image = await async_get_image(hass, eid, timeout=10)
+        except Exception:
+            return _error("snapshot_unavailable", 502)
+        if not allowed() or _require_admin(request) is not None:
+            return _error("camera_unavailable", 403)
+        if image.content_type not in {"image/jpeg", "image/png", "image/webp"}:
+            return _error("snapshot_unavailable", 502)
+        return _no_store(web.Response(body=image.content, content_type=image.content_type,
+                                      headers={"X-Content-Type-Options": "nosniff"}))
+
+
 class V2AdminConfigurationView(HomeAssistantView):
     url = "/api/couchmate/v2/admin/configuration"
     name = "api:couchmate:v2:admin:configuration"
@@ -1402,6 +1553,8 @@ async def async_setup_configuration_api(hass) -> None:
         V2AdminPairingApproveView(),
         V2AdminPairingRejectView(),
         V2AdminConfigurationView(),
+        V2AdminStudioView(),
+        V2AdminStudioCameraView(),
         V2AdminUserAccessView(),
         V2AdminProfilesView(),
         V2AdminProfileView(),

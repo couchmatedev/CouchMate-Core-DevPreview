@@ -26,6 +26,7 @@ from .const import (
 )
 from .storage import async_save_entities
 from .page_layout import render_page
+from .studio import DOCUMENT as STUDIO_DOCUMENT
 from .room_access import client_areas
 from .favorite_rooms import room_suggestions, selection_with_favorites
 from .flow import normalize_flow_mode
@@ -226,6 +227,8 @@ class CouchMateConfiguratorView(HomeAssistantView):
     requires_auth = False
 
     async def get(self, request):
+        if getattr(request, "query", {}).get("section") == "studio":
+            return web.Response(text=STUDIO_HTML, content_type="text/html", headers={"Cache-Control": "no-store"})
         return web.Response(text=HTML, content_type="text/html")
 
 
@@ -1604,7 +1607,17 @@ for(const room of data.areas){
 savedSelection=JSON.stringify(buildSelectionModel());favoriteUI.suggestFavorites.disabled=false;renderAreas();const route=configRoute();if(route.searchParams.get('section')==='flow')renderFlowPage(route.searchParams.get('room'));else showConfigTab(route.searchParams.get('tab')||'rooms',route.searchParams.get('room'));
 save.disabled=false;
 });
-document.querySelectorAll('.nav a[data-core-section]').forEach(link=>{if(link.dataset.coreSection==='management')return;link.onclick=event=>{if(!data)return;event.preventDefault();navigateCore(link.dataset.coreSection)}});
+document.querySelectorAll('.nav a[data-core-section]').forEach(link=>{
+    if(link.dataset.coreSection==='management')return;
+    if(link.dataset.coreSection==='studio'){
+        link.onclick=event=>{
+            if(data && !event.metaKey && !event.ctrlKey && JSON.stringify(buildSelectionModel())!==savedSelection
+               && !confirm('Die Geräteauswahl wurde noch nicht gespeichert. Trotzdem ins TV-Studio wechseln?'))event.preventDefault();
+        };
+        return;
+    }
+    link.onclick=event=>{if(!data)return;event.preventDefault();navigateCore(link.dataset.coreSection)};
+});
 window.addEventListener('popstate',()=>{if(!data)return;const route=configRoute();if(route.searchParams.get('section')==='flow')renderFlowPage(route.searchParams.get('room'));else showConfigTab(route.searchParams.get('tab')||'rooms',route.searchParams.get('room'))});
 backAreas.onclick=()=>showConfigTab('rooms',area?.id,true);
 backDevices.onclick=()=>showConfigTab('devices',area?.id);
@@ -1647,6 +1660,7 @@ save.onclick=async()=>{
 
 
 _COMPANION_HTML = render_page(HTML, "configurator", companion=True)
+STUDIO_HTML = render_page(STUDIO_DOCUMENT, "studio")
 HTML = render_page(HTML, "configurator")
 
 

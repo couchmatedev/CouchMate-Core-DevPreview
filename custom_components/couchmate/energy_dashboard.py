@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime, time, timedelta, timezone
 import logging
 import math
@@ -27,8 +27,10 @@ ENERGY_ROLES = (
     "solar_production",
     "battery_charge",
     "battery_discharge",
+    "home_consumption",
 )
 _CACHE_SECONDS = 300
+_WATT_FACTORS = {"W": 1, "kW": 1000, "MW": 1_000_000, "mW": 0.001}
 
 
 def energy_enabled(selection_model: Any) -> bool:
@@ -43,48 +45,65 @@ def _statistic_id(value: Any) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
+def _electricity_sources(preferences: Mapping[str, Any]) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    """Normalize Home Assistant's legacy and resource-based electricity sources."""
+    raw = preferences.get("sources", preferences.get("energy_sources"))
+    if not isinstance(raw, list):
+        return
+    aliases = {"meter": "grid", "production": "solar", "storage": "battery"}
+    for source in raw:
+        if not isinstance(source, Mapping) or source.get("resource", "electricity") != "electricity":
+            continue
+        kind = source.get("type")
+        if isinstance(kind, str):
+            kind = aliases.get(kind, kind)
+            if kind in {"grid", "solar", "battery", "home"}:
+                yield kind, source
+
+
 def configured_electricity_sources(
     preferences: Mapping[str, Any],
 ) -> tuple[dict[str, set[str]], list[dict[str, str]]]:
     """Extract electricity statistic IDs from current and legacy Energy prefs."""
     sources = {role: set() for role in ENERGY_ROLES}
-    raw_sources = preferences.get("energy_sources", [])
-    if isinstance(raw_sources, list):
-        for source in raw_sources:
-            if not isinstance(source, Mapping):
-                continue
-            kind = source.get("type")
-            entries: list[tuple[str, Any]] = []
-            if kind == "grid":
-                entries.extend((
-                    ("grid_import", source.get("stat_energy_from")),
-                    ("grid_export", source.get("stat_energy_to")),
-                ))
-                # Older HA installations stored separate grid flow arrays.
-                for flow in source.get("flow_from", []) if isinstance(source.get("flow_from"), list) else []:
-                    if isinstance(flow, Mapping):
-                        entries.append(("grid_import", flow.get("stat_energy_from")))
-                for flow in source.get("flow_to", []) if isinstance(source.get("flow_to"), list) else []:
-                    if isinstance(flow, Mapping):
-                        entries.append(("grid_export", flow.get("stat_energy_to")))
-            elif kind == "solar":
-                entries.append(("solar_production", source.get("stat_energy_from")))
-            elif kind == "battery":
-                # HA defines from as discharge, to as charge.
-                entries.extend((
-                    ("battery_discharge", source.get("stat_energy_from")),
-                    ("battery_charge", source.get("stat_energy_to")),
-                ))
-            for role, value in entries:
-                if statistic_id := _statistic_id(value):
-                    sources[role].add(statistic_id)
+    for kind, source in _electricity_sources(preferences):
+        entries: list[tuple[str, Any]] = []
+        if kind == "grid":
+            entries.extend((
+                ("grid_import", source.get("stat_energy_from")),
+                ("grid_export", source.get("stat_energy_to")),
+            ))
+            # Older HA installations stored separate grid flow arrays.
+            for flow in source.get("flow_from", []) if isinstance(source.get("flow_from"), list) else []:
+                if isinstance(flow, Mapping):
+                    entries.append(("grid_import", flow.get("stat_energy_from")))
+            for flow in source.get("flow_to", []) if isinstance(source.get("flow_to"), list) else []:
+                if isinstance(flow, Mapping):
+                    entries.append(("grid_export", flow.get("stat_energy_to")))
+        elif kind == "home":
+            entries.append(("home_consumption", source.get("stat_energy_to")))
+        elif kind == "solar":
+            entries.append(("solar_production", source.get("stat_energy_from")))
+        elif kind == "battery":
+            # HA defines from as discharge, to as charge.
+            for role, field, directions in (
+                ("battery_discharge", "stat_energy_from", ("stat_energy_to_home", "stat_energy_to_grid")),
+                ("battery_charge", "stat_energy_to", ("stat_energy_from_grid", "stat_energy_from_solar")),
+            ):
+                if source.get(field):
+                    entries.append((role, source[field]))
+                else:
+                    entries.extend((role, source.get(direction)) for direction in directions)
+        for role, value in entries:
+            if statistic_id := _statistic_id(value):
+                sources[role].add(statistic_id)
 
     devices: list[dict[str, str]] = []
-    raw_devices = preferences.get("device_consumption", [])
+    raw_devices = preferences.get("devices", preferences.get("device_consumption", []))
     if isinstance(raw_devices, list):
         seen: set[str] = set()
         for device in raw_devices:
-            if not isinstance(device, Mapping):
+            if not isinstance(device, Mapping) or device.get("resource", "electricity") != "electricity":
                 continue
             statistic_id = _statistic_id(device.get("stat_consumption"))
             if statistic_id is None or statistic_id in seen:
@@ -103,9 +122,64 @@ def _finite_number(value: Any) -> float | None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+def current_home_power_w(hass: Any, preferences: Mapping[str, Any]) -> float | None:
+    """Use a whole-home meter or a complete signed grid + solar + battery balance."""
+    sources = list(_electricity_sources(preferences))
+    home = [source for kind, source in sources if kind == "home"]
+    if home and all(source.get("stat_rate") for source in home):
+        meters = home
+    elif any(kind == "grid" for kind, _ in sources):
+        meters = []
+        for kind, source in sources:
+            if kind == "home":
+                continue
+            # Energy resolves inverted and split meters to a signed stat_rate.
+            legacy = source.get("power")
+            if kind == "grid" and not source.get("stat_rate") and isinstance(legacy, list) and legacy:
+                meters.extend(legacy)
+            else:
+                meters.append(source)
+    else:
+        return None
+
+    total = 0.0
+    seen = set()
+    for meter in meters:
+        eid = meter.get("stat_rate") if isinstance(meter, Mapping) else None
+        if not isinstance(eid, str) or not eid.startswith("sensor.") or eid in seen:
+            return None
+        seen.add(eid)
+        state = hass.states.get(eid)
+        if state is None:
+            return None
+        value = _finite_number(state.state)
+        unit = state.attributes.get("unit_of_measurement")
+        if value is None or not isinstance(unit, str) or unit not in _WATT_FACTORS:
+            return None
+        total += value * _WATT_FACTORS[unit]
+    return total if math.isfinite(total) and total >= 0 else None
+
+
+async def _with_live_power(hass: Any, cached: dict[str, Any]) -> dict[str, Any]:
+    """Only Energy's signed power readings change between Recorder refreshes."""
+    result = dict(cached)
+    try:
+        from homeassistant.components.energy.data import async_get_manager
+
+        # HA initializes the Energy singleton once in the background refresh.
+        preferences = (await async_get_manager(hass)).data
+        if isinstance(preferences, Mapping):
+            power = current_home_power_w(hass, preferences)
+            if power is not None:
+                result["current_power_w"] = power
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("Energy power readings unavailable")
+    return result
 
 
 def _local_hour(timestamp: Any, zone: ZoneInfo | timezone) -> str | None:
@@ -122,7 +196,7 @@ def _local_hour(timestamp: Any, zone: ZoneInfo | timezone) -> str | None:
 def _add_home_consumption(
     values: dict[str, float], required_roles: set[str],
 ) -> None:
-    if not required_roles or not required_roles.issubset(values):
+    if not required_roles or "home_consumption" in required_roles or not required_roles.issubset(values):
         return
     consumption = (
         values.get("grid_import", 0)
@@ -180,6 +254,8 @@ def aggregate_energy_statistics(
     }
     if all(sources[role].issubset(total_ids[role]) for role in required_roles):
         _add_home_consumption(totals, required_roles)
+    elif not sources.get("home_consumption", set()).issubset(total_ids["home_consumption"]):
+        totals.pop("home_consumption", None)
     hourly = []
     for hour in sorted(buckets, key=lambda item: datetime.fromisoformat(item).timestamp()):
         values = buckets[hour]
@@ -193,6 +269,8 @@ def aggregate_energy_statistics(
         }
         if all(sources[role].issubset(bucket_ids[hour][role]) for role in required_roles):
             _add_home_consumption(values, required_roles)
+        elif not sources.get("home_consumption", set()).issubset(bucket_ids[hour]["home_consumption"]):
+            values.pop("home_consumption", None)
         if values:
             item: dict[str, Any] = {"start": hour, **values}
             if partial_coverage:
@@ -361,7 +439,7 @@ async def async_energy_dashboard_payload(
     cached = runtime.get("energy_dashboard_cache")
     same_day = isinstance(cached, dict) and cached.get("day") == day
     if same_day and cached.get("expires", 0) > monotonic():
-        return dict(cached["value"])
+        return await _with_live_power(hass, cached["value"])
 
     task = runtime.get("energy_dashboard_task")
     if (task is None or task.done() or runtime.get("energy_dashboard_task_day") != day
@@ -395,7 +473,7 @@ async def async_energy_dashboard_payload(
         runtime["energy_dashboard_task_generation"] = generation
 
     if same_day:
-        return dict(cached["value"])
+        return await _with_live_power(hass, cached["value"])
     start = datetime.combine(local_now.date(), time.min, tzinfo=zone)
     end = datetime.combine(local_now.date() + timedelta(days=1), time.min, tzinfo=zone)
     return {

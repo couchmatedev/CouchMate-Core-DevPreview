@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -314,7 +315,7 @@ def _room_entities(
 # Include only attributes consumed by room cards. In particular do not expose
 # arbitrary entity lists, signed artwork URLs, camera tokens or media sources.
 _ATTRIBUTES = {
-    "light": {"brightness", "color_temp_kelvin", "color_mode"},
+    "light": {"brightness", "color_temp_kelvin", "color_mode", "supported_color_modes", "hs_color"},
     "cover": {"current_position", "current_tilt_position"},
     "climate": {"temperature", "target_temp_low", "target_temp_high", "current_temperature",
                 "current_humidity", "humidity", "temperature_unit", "min_temp", "max_temp",
@@ -325,10 +326,31 @@ _ATTRIBUTES = {
     "timer": {"duration", "remaining", "finishes_at"},
 }
 _COMMON_ATTRIBUTES = {"device_class", "unit_of_measurement", "supported_features"}
+_COLOR_MODES = {"hs", "xy", "rgb", "rgbw", "rgbww"}
+_LIGHT_MODES = _COLOR_MODES | {"onoff", "brightness", "color_temp", "white"}
 _ENTITY_LINK = re.compile(
     r"\b(?:" + "|".join(sorted(_ROOM_DOMAINS | {"scene", "script", "alarm_control_panel", "group"}))
     + r")\.[a-z0-9_]+\b", re.IGNORECASE
 )
+
+
+def _light_modes(value: Any) -> set[str]:
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        return set()
+    return {mode for mode in value if isinstance(mode, str) and mode in _LIGHT_MODES}
+
+
+def supports_light_color(attributes: Mapping[str, Any]) -> bool:
+    """HA converts a hue/saturation pair for RGB and XY lights as well."""
+    return bool(_light_modes(attributes.get("supported_color_modes")) & _COLOR_MODES)
+
+
+def _valid_hs_color(value: Any) -> bool:
+    return (
+        isinstance(value, (list, tuple)) and len(value) == 2
+        and all(type(n) in (float, int) and 0 <= n <= upper
+                for n, upper in zip(value, (360, 100)))
+    )
 
 
 def room_attributes(entity_id: str, attributes: dict[str, Any]) -> dict[str, Any]:
@@ -336,7 +358,13 @@ def room_attributes(entity_id: str, attributes: dict[str, Any]) -> dict[str, Any
     result = {}
     for key in _COMMON_ATTRIBUTES | _ATTRIBUTES.get(entity_id.partition(".")[0], set()):
         value = attributes.get(key)
-        if key == "hvac_modes" and isinstance(value, list):
+        if key == "supported_color_modes":
+            if modes := _light_modes(value):
+                result[key] = sorted(modes)
+        elif key == "hs_color":
+            if _valid_hs_color(value):
+                result[key] = list(value)
+        elif key == "hvac_modes" and isinstance(value, list):
             result[key] = [mode for mode in value if isinstance(mode, str) and mode in _HVAC_MODES]
         elif isinstance(value, (bool, int)) or (isinstance(value, float) and math.isfinite(value)):
             result[key] = value
@@ -363,6 +391,11 @@ def valid_room_service_data(domain: str, service: str, data: dict[str, Any]) -> 
     """Reject all secondary selectors and nested targets before HA dispatch."""
     if domain not in _ROOM_DOMAINS:
         return False
+    if domain == "light" and service == "turn_on" and "hs_color" in data:
+        if not _valid_hs_color(data["hs_color"]):
+            return False
+        # A combined colour and brightness change is one targeted HA action.
+        data = {k: v for k, v in data.items() if k != "hs_color"}
     if not data:
         return True
     key = _SERVICE_KEYS.get((domain, service))

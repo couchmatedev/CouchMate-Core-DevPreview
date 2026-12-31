@@ -10,6 +10,7 @@ import re
 from collections.abc import Mapping
 from datetime import date, datetime
 from enum import Enum
+from time import monotonic
 from typing import Any
 
 from aiohttp import web
@@ -40,6 +41,7 @@ from .room_entities import (
     allowed_entities,
     entity_area,
     room_attributes,
+    supports_light_color,
     valid_room_service_data,
 )
 from .security_dashboard import (
@@ -141,6 +143,78 @@ def _json_safe(value: Any) -> Any:
         except Exception:  # noqa: BLE001
             pass
     return str(value)
+
+
+def _forecast_rows(raw: Any, limit: int) -> list[dict[str, Any]]:
+    """Keep broken provider rows from invalidating the entire client dashboard."""
+    rows = []
+    if not isinstance(raw, list):
+        return rows
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        stamp = item.get("datetime")
+        if isinstance(stamp, (datetime, date)):
+            stamp = stamp.isoformat()
+        if not isinstance(stamp, str) or not stamp:
+            continue
+        row = {"datetime": stamp}
+        if isinstance(item.get("condition"), str):
+            row["condition"] = item["condition"]
+        for key in ("temperature", "templow", "precipitation_probability"):
+            value = item.get(key)
+            if isinstance(value, bool):
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(number):
+                row[key] = number
+        rows.append(row)
+        if len(rows) == limit:
+            break
+    return rows
+
+
+async def _weather_forecasts(hass: HomeAssistant, entity_id: str, features: Any) -> dict[str, list]:
+    """Share one bounded forecast for the selected station across full snapshots."""
+    runtime = hass.data[DOMAIN]
+    # WeatherEntityFeature.FORECAST_DAILY and FORECAST_HOURLY. Older
+    # providers without a feature mask continue to request the daily feed.
+    mask = features if isinstance(features, int) else 1
+    units = getattr(hass.config, "units", None)
+    key = (entity_id, mask, getattr(units, "temperature_unit", None))
+    cached = runtime.get("weather_forecast_cache")
+    if cached and cached["key"] == key and cached["expires"] > monotonic():
+        return cached["rows"]
+
+    async def fetch(kind: str, limit: int) -> list:
+        try:
+            response = await asyncio.wait_for(hass.services.async_call(
+                "weather", "get_forecasts", {"type": kind}, blocking=True,
+                target={"entity_id": entity_id}, return_response=True,
+            ), timeout=4)
+            if isinstance(response, Mapping):
+                source = response.get(entity_id, response)
+                if isinstance(source, Mapping):
+                    return _forecast_rows(source.get("forecast"), limit)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Unable to load %s forecast for %s", kind, entity_id)
+        return []
+
+    requests = {}
+    if mask & 1:
+        requests["forecast"] = fetch("daily", 7)
+    if mask & 2:
+        requests["hourly"] = fetch("hourly", 24)
+    rows = {"forecast": [], "hourly": []}
+    # Keep both feeds within a single timeout window on a slow station.
+    if requests:
+        rows.update(zip(requests, await asyncio.gather(*requests.values())))
+    lifetime = 900 if all(rows[field] for field in requests) else 60
+    runtime["weather_forecast_cache"] = {"key": key, "expires": monotonic() + lifetime, "rows": rows}
+    return rows
 
 
 def _entity_payload(hass: HomeAssistant, entity_id: str) -> dict[str, Any] | None:
@@ -310,7 +384,7 @@ class CouchMateInfoView(HomeAssistantView):
         hass = request.app["hass"]
         return web.json_response({
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.23",
+            "version": "1.4.0-beta.24",
             "domain": DOMAIN,
             "filtered_entities_count": len(hass.data.get(DOMAIN, {}).get("entities", [])),
             "pairing": True,
@@ -468,7 +542,7 @@ class CouchMateClientInfoView(HomeAssistantView):
         return web.json_response({
             "client_id": client_id,
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.23",
+            "version": "1.4.0-beta.24",
             "status": "active",
             "entities_count": count,
         }, headers={"Cache-Control": "no-store"})
@@ -547,6 +621,7 @@ class CouchMateClientEntitiesView(HomeAssistantView):
                 return web.json_response({"error": "access_changed"}, status=403)
             since = None
 
+        selection_generation = runtime.get("energy_dashboard_generation", 0)
         selected = list(hass.data.get(DOMAIN, {}).get("entities", []))
         explicit_entity_ids = list(hass.data.get(DOMAIN, {}).get("explicit_entities", []))
         full_device_ids = list(hass.data.get(DOMAIN, {}).get("devices", []))
@@ -824,36 +899,26 @@ class CouchMateClientEntitiesView(HomeAssistantView):
                 weather = {
                     "entity_id": weather_entity_id,
                     "state": weather_state.state,
-                    "attributes": dict(weather_state.attributes),
+                    "attributes": _json_safe(dict(weather_state.attributes)),
                     "forecast": [],
+                    "hourly": [],
                 }
                 # The editor needs the current temperature. Keep the forecast
                 # service out of the frequent live state requests.
                 if not live:
-                    try:
-                        response = await hass.services.async_call(
-                            "weather",
-                            "get_forecasts",
-                            {"type": "daily"},
-                            blocking=True,
-                            target={"entity_id": weather_entity_id},
-                            return_response=True,
-                        )
-                        if isinstance(response, dict):
-                            entity_response = response.get(weather_entity_id, response)
-                            if isinstance(entity_response, dict):
-                                forecast = entity_response.get("forecast", [])
-                                if isinstance(forecast, list):
-                                    weather["forecast"] = forecast[:3]
-                    except Exception as err:  # noqa: BLE001
-                        _LOGGER.debug("Unable to load daily weather forecast for %s: %s", weather_entity_id, err)
+                    weather.update(await _weather_forecasts(
+                        hass, weather_entity_id, weather_state.attributes.get("supported_features"),
+                    ))
 
         screenshot_request = None
         energy_dashboard = {"enabled": False}
         if scope is None:
             energy_dashboard = await async_energy_dashboard_payload(hass, selection_model)
             # Weather and energy lookups can yield while an admin changes access.
-            if not _still_paired(hass, client_id) or access != access_fields(hass, client_id):
+            if (runtime is not hass.data.get(DOMAIN)
+                    or selection_generation != runtime.get("energy_dashboard_generation", 0)
+                    or configured_weather_entity != runtime.get("weather_entity")
+                    or not _still_paired(hass, client_id) or access != access_fields(hass, client_id)):
                 return web.json_response({"error": "access_changed"}, status=403)
             screenshot_request = _diagnostics(hass).pending_for_target(client_id)
             if screenshot_request and not _is_screenshot_controller(hass, screenshot_request.requester_client_id):
@@ -1125,7 +1190,8 @@ class CouchMateClientServiceView(HomeAssistantView):
             return web.json_response({"error": "missing_entity_ids"}, status=400)
 
         restricted = client_areas(hass, client_id) is not None
-        if restricted and not valid_room_service_data(domain, service, service_data):
+        color_change = domain == "light" and "hs_color" in service_data
+        if (restricted or color_change) and not valid_room_service_data(domain, service, service_data):
             return web.json_response({"error": "service_not_allowed"}, status=403)
 
         if domain == "alarm_control_panel":
@@ -1165,6 +1231,10 @@ class CouchMateClientServiceView(HomeAssistantView):
         if len(existing) != len(entity_ids):
             missing = sorted(set(entity_ids) - set(existing))
             return web.json_response({"error": "entity_not_found", "entities": missing}, status=404)
+        if color_change and any(
+            not supports_light_color(hass.states.get(entity_id).attributes) for entity_id in entity_ids
+        ):
+            return web.json_response({"error": "unsupported_light_color"}, status=400)
 
         try:
             await hass.services.async_call(
