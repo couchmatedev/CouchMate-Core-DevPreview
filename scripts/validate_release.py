@@ -20,7 +20,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENTS = ROOT / "custom_components"
 PACKAGE = COMPONENTS / "couchmate"
-EXPECTED_VERSION = "1.4.0-beta.14"
+EXPECTED_VERSION = "1.4.0-beta.16"
 EXPECTED_BRAND = "CouchMate Core Dev Preview"
 FORBIDDEN_NAMESPACES = (
     "/api/couchmate_dev/",
@@ -267,7 +267,7 @@ def check_http_views() -> None:
             views[node.name] = (url, name, relative(path))
             view_nodes[node.name] = node
 
-    require(len(views) == 36, f"expected 36 HTTP views, found {len(views)}")
+    require(len(views) == 40, f"expected 40 HTTP views, found {len(views)}")
     urls = [item[0] for item in views.values()]
     names = [item[1] for item in views.values()]
     duplicate_urls = sorted(value for value, count in Counter(urls).items() if count > 1)
@@ -294,6 +294,20 @@ def check_http_views() -> None:
             f"required v1 view {class_name} changed: expected {expected}, found {actual[:2]}",
         )
 
+    art_routes = {
+        "V2ClientArtView": ("/api/couchmate/v2/client/art", {"get"}),
+        "V2ClientArtMutationView": ("/api/couchmate/v2/client/art/{item_id}", {"put", "delete"}),
+        "V2ClientArtImageView": ("/api/couchmate/v2/client/art/{item_id}/{revision}.jpg", {"get"}),
+    }
+    for class_name, (url, methods) in art_routes.items():
+        require(class_name in views and views[class_name][0] == url,
+                f"private Art Mode route {class_name} is missing or changed")
+        actual_methods = {
+            item.name for item in view_nodes[class_name].body
+            if isinstance(item, ast.AsyncFunctionDef)
+        }
+        require(methods.issubset(actual_methods), f"Art Mode route {class_name} needs methods {methods}")
+
     layout_view = views.get("V2ClientDashboardLayoutView")
     require(
         layout_view is not None and layout_view[:2] == (
@@ -307,6 +321,19 @@ def check_http_views() -> None:
         if isinstance(item, ast.AsyncFunctionDef)
     }
     require({"get", "put"}.issubset(layout_methods), "dashboard-layout must support GET and PUT")
+    glow_view = views.get("V2ClientHeroGlowView")
+    require(
+        glow_view is not None and glow_view[:2] == (
+            "/api/couchmate/v2/client/hero-glow",
+            "api:couchmate:v2:client:hero-glow",
+        ),
+        "shared Hero Glow requires the canonical hero-glow API",
+    )
+    glow_methods = {
+        item.name for item in view_nodes["V2ClientHeroGlowView"].body
+        if isinstance(item, ast.AsyncFunctionDef)
+    }
+    require({"get", "put"}.issubset(glow_methods), "hero-glow must support GET and PUT")
     pairing_tree = ast.parse((PACKAGE / "pairing.py").read_text(encoding="utf-8"))
     allowed_capabilities = set()
     for item in pairing_tree.body:
@@ -388,7 +415,7 @@ def main() -> int:
         return 1
     print(
         "release validation: PASS "
-        f"({EXPECTED_BRAND}, {EXPECTED_VERSION}, 36 unique HTTP views)"
+        f"({EXPECTED_BRAND}, {EXPECTED_VERSION}, 40 unique HTTP views)"
     )
     return 0
 

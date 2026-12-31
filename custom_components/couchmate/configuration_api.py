@@ -421,6 +421,47 @@ class V2ClientDashboardLayoutView(HomeAssistantView):
             return _no_store(_operation_error(err))
 
 
+class V2ClientHeroGlowView(HomeAssistantView):
+    """Read or narrowly edit glow settings for the assigned profile."""
+
+    url = "/api/couchmate/v2/client/hero-glow"
+    name = "api:couchmate:v2:client:hero-glow"
+    requires_auth = False
+
+    async def get(self, request):
+        client_id = await _client_id(request)
+        if client_id is None:
+            return _no_store(_error("unauthorized", 401))
+        return _no_store(web.json_response(
+            _configuration(request.app["hass"]).client_hero_glow(client_id)
+        ))
+
+    async def put(self, request):
+        client_id = await _client_id(request)
+        if client_id is None:
+            return _no_store(_error("unauthorized", 401))
+        hass = request.app["hass"]
+        if not any(
+            _pairing(hass).client_has_capability(client_id, capability)
+            for capability in ("dashboard:write", "configuration:write")
+        ):
+            return _no_store(_error("capability_required", 403, capability="dashboard:write"))
+        manager = _configuration(hass)
+        try:
+            glow = await manager.async_update_client_hero_glow(
+                client_id, await _json_body(request)
+            )
+            return _no_store(web.json_response(glow))
+        except ConflictError as err:
+            return _no_store(_error(
+                "revision_conflict", 409, str(err),
+                current_revision=err.current_revision,
+                hero_glow=manager.client_hero_glow(client_id),
+            ))
+        except Exception as err:  # noqa: BLE001
+            return _no_store(_operation_error(err))
+
+
 def _file_response(
     request: web.Request,
     metadata: Any,
@@ -983,6 +1024,7 @@ async def async_setup_configuration_api(hass) -> None:
         V2ClientProfileView(),
         V2ClientSettingsView(),
         V2ClientDashboardLayoutView(),
+        V2ClientHeroGlowView(),
         V2ClientBackgroundView(),
         V2ClientBackgroundMutationView(),
         V2AdminPairingRequestsView(),
@@ -997,3 +1039,5 @@ async def async_setup_configuration_api(hass) -> None:
         V2AdminBackgroundView(),
     ):
         hass.http.register_view(view)
+    from .art_api import async_setup_art_api
+    await async_setup_art_api(hass)

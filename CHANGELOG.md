@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0-beta.16 · Kunstmodus und gemeinsamer Hero-Glow
+
+- **Kunstmodus** – Lade auf iPhone oder iPad bis zu 30 eigene Fotos pro Profil hoch und zeige sie auf Apple TV an. Die Galerie bleibt von den Raumhintergründen getrennt. Der Core richtet Bilder aus, entfernt EXIF-Daten und speichert JPEGs mit höchstens 3840 × 2160 Pixeln im ursprünglichen Seitenverhältnis.
+- **Fotos verwalten** – Gekoppelte Geräte können die Fotos ihres zugewiesenen Profils anzeigen. Hochladen und Löschen erfordern die Freigabe für Raumbilder (`backgrounds:write`).
+- **Hero-Glow** – Geräte im selben Profil teilen sich Leuchtfarbe und Intensität. Änderungen vom Apple TV aktualisieren gezielt diese beiden Einstellungen. Bei konkurrierenden Änderungen prüft der Core die Revision und das Profil.
+- **Layoutdesigner** – Die iPhone-App speichert Kartengrößen und Stile über die vorhandenen Profileinstellungen. Für die interaktive TV-Vorschau und die Anzeige der Größen werden die aktualisierten CouchMate-Apps benötigt.
+
+### Aktualisieren
+
+Erstelle vor dem Update ein Home-Assistant-Backup. Aktualisiere die vorhandene Installation und starte Home Assistant vollständig neu. Entferne den Integrationseintrag nicht, da dabei Kopplungen, Einstellungen und Bilder gelöscht werden. Prüfe unter **Apple TVs & Design**, ob iPhone und Apple TV dasselbe Profil verwenden. Kopple ein Gerät bei fehlenden Schreibrechten erneut und bestätige die angeforderten Rechte.
+
 ## 27.09.2026 – Core 1.4.0-beta.15 · Energie-Einspeisung
 
 - Die Energie-API übernimmt Netz-Einspeisung aus Home Assistants `stat_energy_to` beziehungsweise älteren `flow_to`-Einträgen auch dann, wenn eine weitere konfigurierte Einspeisequelle heute keine Recorder-Daten liefert. Vorhandene Werte werden summiert; `energy_dashboard.coverage` und `hourly[].coverage` kennzeichnen unvollständige Quellgruppen mit `configured_sources` und `reporting_sources`.

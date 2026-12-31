@@ -381,6 +381,12 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         _LOGGER.exception("Error removing CouchMate room backgrounds")
 
     try:
+        from .art_gallery import ArtGalleryManager
+        await ArtGalleryManager(hass).async_remove_all()
+    except Exception:
+        _LOGGER.exception("Error removing CouchMate private art gallery")
+
+    try:
         pairing_store = Store(
             hass,
             PAIRING_CLIENT_STORAGE_VERSION,

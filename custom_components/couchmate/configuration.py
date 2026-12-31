@@ -51,6 +51,9 @@ _MAX_PROFILE_NAME_LENGTH = 80
 _MAX_IDENTIFIER_LENGTH = 256
 _MAX_DASHBOARD_ORDER_ITEMS = 2048
 _MAX_DASHBOARD_ROOMS = 256
+_HERO_GLOW_COLORS = frozenset(
+    {"couchMate", "ice", "blue", "violet", "amber", "white"}
+)
 _PROFILE_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -116,6 +119,15 @@ def _default_profile() -> dict[str, Any]:
 
 def _default_dashboard_layout() -> dict[str, Any]:
     return {"room_order": [], "widget_orders": {}}
+
+
+def _valid_hero_glow_intensity(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and 0 <= value <= 1
+        and math.isfinite(value)
+    )
 
 
 def _dashboard_order(value: Any, *, path: str) -> list[str]:
@@ -565,6 +577,83 @@ class ConfigurationManager:
             "profile_id": profile_id,
             **deepcopy(self._data["profiles"][profile_id]["dashboard_layout"]),
         }
+
+    def client_hero_glow(self, client_id: str) -> dict[str, Any]:
+        """Return only the shared glow values of a client's assigned profile."""
+        normalized_client_id = _require_identifier(client_id, field="client_id")
+        profile_id = self._data["client_assignments"].get(
+            normalized_client_id, DEFAULT_PROFILE_ID
+        )
+        settings = self._data["profiles"][profile_id]["settings"]
+        companion = settings.get("companion")
+        companion = companion if isinstance(companion, dict) else {}
+        intensity = companion.get("hero_glow_intensity")
+        if not _valid_hero_glow_intensity(intensity):
+            intensity = None
+        color = companion.get("hero_glow_color")
+        if not isinstance(color, str) or color not in _HERO_GLOW_COLORS:
+            color = None
+        return {
+            "revision": self._data["revision"],
+            "profile_id": profile_id,
+            "hero_glow_intensity": intensity,
+            "hero_glow_color": color,
+        }
+
+    async def async_update_client_hero_glow(
+        self, client_id: str, update: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Atomically patch the two glow fields without replacing settings."""
+        await self.async_initialize()
+        normalized_client_id = _require_identifier(client_id, field="client_id")
+        if not isinstance(update, Mapping):
+            raise ValidationError("must be an object", path="hero_glow")
+        allowed = {
+            "expected_revision", "profile_id", "hero_glow_intensity", "hero_glow_color"
+        }
+        if set(update) - allowed:
+            raise ValidationError("contains unsupported fields", path="hero_glow")
+        if not any(key in update for key in ("hero_glow_intensity", "hero_glow_color")):
+            raise ValidationError("must include a glow value", path="hero_glow")
+        expected_revision = _require_revision(
+            update.get("expected_revision"), field="expected_revision"
+        )
+        requested_profile_id = _require_identifier(
+            update.get("profile_id"), field="profile_id"
+        )
+        intensity = update.get("hero_glow_intensity")
+        if "hero_glow_intensity" in update:
+            if not _valid_hero_glow_intensity(intensity):
+                raise ValidationError("must be a number from 0 to 1", path="hero_glow_intensity")
+            intensity = float(intensity)
+        color = update.get("hero_glow_color")
+        if "hero_glow_color" in update and (
+            not isinstance(color, str) or color not in _HERO_GLOW_COLORS
+        ):
+            raise ValidationError("must be a supported color preset", path="hero_glow_color")
+
+        async with self._lock:
+            self._check_revision(expected_revision)
+            profile_id = self._data["client_assignments"].get(
+                normalized_client_id, DEFAULT_PROFILE_ID
+            )
+            if requested_profile_id != profile_id:
+                raise ConflictError(expected_revision, self._data["revision"])
+            candidate = deepcopy(self._data)
+            profile = candidate["profiles"][profile_id]
+            existing_companion = profile["settings"].get("companion", {})
+            if not isinstance(existing_companion, dict):
+                raise ValidationError("must be an object", path="settings.companion")
+            companion = profile["settings"].setdefault("companion", {})
+            if "hero_glow_intensity" in update:
+                companion["hero_glow_intensity"] = intensity
+            if "hero_glow_color" in update:
+                companion["hero_glow_color"] = color
+            if profile == self._data["profiles"][profile_id]:
+                return self.client_hero_glow(normalized_client_id)
+            profile["revision"] += 1
+            await self._commit(candidate)
+            return self.client_hero_glow(normalized_client_id)
 
     async def async_update_client_dashboard_layout(
         self, client_id: str, update: Mapping[str, Any]

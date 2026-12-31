@@ -1,10 +1,10 @@
 # Dashboard layout API (Dev Preview)
 
-`/api/couchmate/v2/client/dashboard-layout` uses the existing paired-client bearer token. GET is available to every paired client. PUT requires the explicitly approved `dashboard:write` capability; existing `configuration:write` grants are also accepted. The narrow dashboard capability does not grant access to profile assignment, settings replacement, backgrounds, or admin routes.
+`/api/couchmate/v2/client/dashboard-layout` uses the existing paired-client bearer token. GET is available to every paired client. PUT requires the explicitly approved `dashboard:write` capability. Existing `configuration:write` grants are also accepted. The narrow dashboard capability does not grant access to profile assignment, settings replacement, backgrounds, or admin routes.
 
 ## Read
 
-GET returns HTTP 200 with `Cache-Control: no-store`:
+GET returns HTTP 200 with `Cache-Control: no-store`.
 
 ```json
 {
@@ -23,7 +23,7 @@ An empty profile starts with `room_order: []` and `widget_orders: {}`. Clients a
 
 ## Change one order
 
-PUT takes the revision returned by GET, the profile ID, and exactly one order:
+PUT takes the revision returned by GET, the profile ID, and exactly one order.
 
 ```json
 {
@@ -40,7 +40,7 @@ Successful PUT returns HTTP 200 with the complete current layout in the same sha
 
 ## Conflicts and synchronization
 
-`revision` is the global configuration revision, covering profile assignments as well as layout edits. Concurrent changes return HTTP 409:
+`revision` is the global configuration revision, covering profile assignments as well as layout edits. Concurrent changes return HTTP 409.
 
 ```json
 {
@@ -57,25 +57,25 @@ Successful PUT returns HTTP 200 with the complete current layout in the same sha
 
 The response also includes a diagnostic `message`. A mismatching `profile_id` returns the same conflict response, even when its revision matches. Clients may reapply only the user's changed order against the latest revision, preserving every other scope. On a profile change, tvOS parks the previous profile's pending edits in that profile's cache and loads the newly assigned profile's cache. Those edits resume only if the client returns to their original profile. Never rebase them into the newly assigned profile.
 
-Other Apple TVs observe saved layouts through GET polling every five seconds while the dashboard is active, and on reconnect. The normal configuration ETag and sync token change with layout writes as well; no websocket event is added. tvOS caches confirmed layouts and queued offline edits separately for each Core connection, paired client, and profile, then resynchronizes when connected. An old Core returns 404/405; clients must preserve their default layout and indicate that synchronization is unavailable.
+Other Apple TVs observe saved layouts through GET polling every five seconds while the dashboard is active, and on reconnect. The normal configuration ETag and sync token change with layout writes as well. No websocket event is added. tvOS caches confirmed layouts and queued offline edits separately for each Core connection, paired client, and profile, then resynchronizes when connected. An old Core returns 404/405. Clients must preserve their default layout and indicate that synchronization is unavailable.
 
 Other errors: HTTP 400 for malformed input, 401 for an invalid/missing client token, and 403 with `error: "capability_required"` and `capability: "dashboard:write"` when the paired client lacks write permission.
 
-## Aktueller tvOS-Hero (1.1, Build 9)
+## Room cards and shared sizes
 
-Geräte werden per langem Druck auf die Auswahltaste an der fokussierten Kachel
-angeordnet. Es gibt keinen separaten Anordnen-Bereich im Hero. Die App verwendet
-`scope: "widgets"`, `room_id: "hero|<Home-Assistant-area_id>"` und unveränderte
-Entitäts-IDs, zum Beispiel `light.ceiling`. Zwei Gerätespalten und Kartengrößen
-sind Darstellungseigenschaften der App, keine Änderung des Core-Datenformats.
+For the center cards in a room, the widget order key is `hero|<area_id>` and the values are Home Assistant entity IDs. The order never grants access to a device. The device selection comes from `profile.settings.companion.hero_entity_order`. Clients apply an existing widget order to that selection.
 
-Kartengrößen bleiben lokal auf dem Apple TV. Die bisherige Companion liest und
-bearbeitet weiterhin `settings.companion.hero_entity_order`. Dieser Auswahlbereich
-wird durch den neuen Reihenfolge-Endpunkt nicht überschrieben; die Companion
-spiegelt den TV-Reihenfolge-Override noch nicht. Das erfordert eine gesonderte
-Client-Anpassung, keine automatische Erweiterung von Gerätefreigaben im Core.
+The layout designer uses the existing profile settings endpoint with `configuration:write`. A client reads `GET /api/couchmate/v2/client/configuration`, merges changes into the complete profile settings, and sends `settings` and `expected_revision` to `PUT /api/couchmate/v2/client/settings`. Preserve unrelated keys and check the assigned profile before retrying a revision conflict.
 
-Core 1.4.0-beta.12 enthält die Layout-Schnittstelle. Nach Installation ist ein
-vollständiger Home-Assistant-Neustart erforderlich. Bestehende Kopplungen erhalten
-keine zusätzlichen Rechte automatisch: Ohne `dashboard:write` oder
-`configuration:write` erneut koppeln und die Schreibfreigabe bestätigen.
+| Key under `profile.settings.companion` | Contents |
+| --- | --- |
+| `hero_entity_order` | Selected device IDs by area |
+| `hero_layouts` | Card styles by area |
+| `hero_card_sizes` | Area ID → entity ID → `compact`, `standard` or `large` |
+| `hero_glow_color` and `hero_glow_intensity` | Shared color preset and intensity from 0 to 1 |
+
+Card sizes are stored separately from styles so a room style edit can preserve them. Apple TV fits cards to the available space. XL and XXL media sizes remain local to the TV.
+
+## Shared glow
+
+`GET /api/couchmate/v2/client/hero-glow` reads the assigned profile's values. A PUT to the same route sends `expected_revision`, `profile_id` and at least one of the two glow fields. It requires `dashboard:write` or `configuration:write`. A stale revision or changed profile returns HTTP 409. This update leaves unrelated settings intact.
