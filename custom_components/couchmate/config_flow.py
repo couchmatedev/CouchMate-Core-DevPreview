@@ -22,6 +22,7 @@ from .const import (
     CONF_DEVICES,
     CONF_ENTITIES,
     CONF_EXCLUDED_ENTITIES,
+    CONFIGURATION_MANAGER,
     DOMAIN,
     PAIRING_MANAGER,
 )
@@ -506,7 +507,8 @@ class CouchMateOptionsFlow(_SelectionMixin, config_entries.OptionsFlow):
             return self.async_abort(reason="no_paired_clients")
         if user_input is not None:
             for client_id in user_input.get(CONF_CLIENTS, []):
-                await self._pairing_manager().async_revoke_client(client_id)
+                if await self._pairing_manager().async_revoke_client(client_id):
+                    await self.hass.data[DOMAIN][CONFIGURATION_MANAGER].async_remove_client_assignment(client_id)
             return self.async_create_entry(title="", data={})
         return self.async_show_form(
             step_id="paired_clients",

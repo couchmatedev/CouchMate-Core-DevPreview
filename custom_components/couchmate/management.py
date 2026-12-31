@@ -31,8 +31,11 @@ HTML = r'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name
 .pairing-list{grid-template-columns:minmax(0,1fr)}.pairing-card,.pairing-top,.pairing-top>div:last-child{min-width:0}.pairing-top h3{overflow-wrap:anywhere}.pairing-empty-icon{margin-inline:auto}.client-actions{display:flex;gap:9px;flex-wrap:wrap;justify-content:flex-end}
 .client{grid-template-columns:minmax(0,1fr) minmax(190px,255px) minmax(230px,1fr)}
 .client h3,.client .sub,.card h3,.card .sub{overflow-wrap:anywhere}
-.client-actions .grant{flex-basis:100%}
-.client-actions .grant[aria-pressed=true]{color:var(--accent);border-color:var(--accent)}
+.client-actions .grant{flex-basis:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;text-align:left}
+.grant[aria-checked=true]{color:var(--accent);border-color:var(--accent)}
+.grant[role=switch]::after{content:"";flex:0 0 36px;height:21px;border-radius:20px;background:radial-gradient(circle at 10.5px 50%,#fff 7px,transparent 8px),#58656b}
+.grant[aria-checked=true]::after{background:radial-gradient(circle at 25.5px 50%,#0f1416 7px,transparent 8px),var(--accent)}
+.client-actions .paused{color:var(--warning);border-color:var(--warning)}
 .pairing-actions label{grid-column:1/-1;flex-basis:100%;font-size:14px;color:var(--muted)}
 .pairing-actions select{margin-top:5px}
 .user-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr) 248px;gap:18px;align-items:center;padding:17px 0;overflow-wrap:anywhere}
@@ -82,7 +85,10 @@ HTML = r'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name
 <div class="panel"><div id="userError" role="status"></div><div id="userList"><div class="sub">Nutzer werden geladen …</div></div></div>
 </section>
 <section class="section"><div class="section-head"><div><h2>Profile</h2><div class="sub">Apple TVs und Companion Apps können Profile gemeinsam verwenden oder getrennt konfiguriert werden.</div></div></div><div class="panel"><form id="profileForm" class="form"><input id="profileName" class="field" maxlength="60" placeholder="Profilname, z. B. Wohnzimmer" required><select id="copyProfile"><option value="">Leeres Profil</option></select><button class="button" type="submit">Profil erstellen</button></form><div id="profileGrid" class="grid" style="margin-top:22px"></div></div></section>
-<section class="section"><div class="section-head"><div><h2>Verbundene Apple TVs &amp; Companion Apps</h2><div class="sub">Weise jedem Gerät ein Profil zu. Über „Raumrechte verwalten“ darf ein vertrauenswürdiges iPhone Raumrechte und Gerätezuordnungen ändern. Nutzerprofile und Profile mit Kamerabeschränkungen verwaltest du nur hier im Core.</div></div></div><div id="clientPanel" class="panel"></div></section>
+<section class="section"><div class="section-head"><div><h2>Verbundene Apple TVs &amp; Companion Apps</h2>
+<div class="sub">Mit „Raumrechte verwalten“ darf ein vertrauenswürdiges iPhone Räume und Geräte zuordnen. Nutzerprofile und Profile mit Kamerabeschränkungen verwaltest du nur hier im Core.</div>
+<p class="sub" id="configuratorNotice"><strong>Konfigurator</strong> erlaubt einem Companion, alle Geräte und Funktionen einschließlich neuer Kameras für CouchMate freizugeben. Änderungen betreffen alle Profile. Individuelle Einschränkungen gelten weiter. Ein Profilwechsel oder eine Einschränkung entzieht dieses Recht.</p>
+</div></div><div id="clientPanel" class="panel"></div></section>
 <section class="section"><div class="section-head"><div><h2>Hintergründe</h2><div class="sub">JPEG oder PNG ab 1280 × 720. Der Core entfernt Metadaten und speichert nur 16:9-Versionen.</div></div></div><article class="panel home-background" aria-labelledby="homeBackgroundTitle"><div id="homeBackgroundPreview" class="preview home-preview generated" role="img" aria-label="Vorschau des gemeinsamen Zuhause-Hintergrunds"><span>Generierter CouchMate-Hintergrund</span></div><div class="home-content"><div class="eyebrow">Ganzes Zuhause</div><h3 id="homeBackgroundTitle">Gemeinsamer Hintergrund</h3><div id="homeBackgroundStatus" class="sub">Wird geladen …</div><div class="actions"><input class="file" id="homeBackgroundFile" type="file" accept="image/jpeg,image/png" aria-label="Gemeinsamen Zuhause-Hintergrund auswählen"><label id="homeBackgroundLabel" class="button secondary" for="homeBackgroundFile">Bild auswählen</label><button id="removeHomeBackground" class="button danger" type="button" disabled>Zuhause-Hintergrund entfernen</button></div><div class="home-note">Dieser Hintergrund wird automatisch in allen Räumen ohne eigenes Raumbild verwendet. Eigene Raumbilder bleiben beim Ersetzen oder Entfernen unverändert.</div></div></article><div class="room-head"><div><h3>Raumhintergründe</h3><div class="sub">Ein eigenes Raumbild überschreibt den gemeinsamen Hintergrund nur in diesem Raum.</div></div></div><div id="backgroundGrid" class="grid"></div></section></main><div id="toast" class="toast hidden" role="status" aria-live="polite"></div><dialog id="roomAccessEditor" aria-labelledby="accessTitle">
 <form id="accessForm">
 <header><div class="eyebrow">Freigaben</div><h2 id="accessTitle" tabindex="-1" autofocus></h2><div class="sub" id="accessTargets"></div></header>
@@ -119,7 +125,12 @@ const esc=v=>String(v??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 function notify(kind,title,text){toast.className='toast '+kind;toast.innerHTML=`<strong>${esc(title)}</strong><div>${esc(text)}</div>`;clearTimeout(notify.timer);notify.timer=setTimeout(()=>toast.classList.add('hidden'),5500)}
 async function api(url,options={}){options.headers={...(options.headers||{}),...auth()};const response=await fetch(url,options);let body={};if(response.status!==204){try{body=await response.json()}catch(_){body={}}}if(!response.ok){const message=response.status===401||response.status===403?'Nur Home-Assistant-Administratoren dürfen diese Seite verwenden.':body.message||body.error||`HTTP ${response.status}`;const error=new Error(message);error.status=response.status;error.code=body.error;throw error}return body}
 function clearObjectURLs(){for(const url of objectURLs.values())URL.revokeObjectURL(url);objectURLs.clear()}
-async function reload(){state=await api('/api/couchmate/v2/admin/configuration');renderGeneration+=1;previewBlobs.clear();clearObjectURLs();render()}
+const configurationURL='/api/couchmate/v2/admin/configuration';
+function applyConfiguration(snapshot){
+ if(!Array.isArray(snapshot?.profiles)||!Array.isArray(snapshot.areas)||!Array.isArray(snapshot.clients))throw new Error('Ungültige Konfiguration');
+ state=snapshot;renderGeneration+=1;previewBlobs.clear();clearObjectURLs();render();
+}
+async function reload(){applyConfiguration(await api(configurationURL))}
 const pairingBase='/api/couchmate/v2/admin/pairing-requests';
 const capabilityNames={'configuration:write':'Layout im Profil ändern','backgrounds:write':'Raumbilder verwalten','dashboard:write':'Dashboard-Kacheln anordnen'};
 function normalizedCapabilities(item){return Array.isArray(item?.capabilities)?[...new Set(item.capabilities.filter(value=>typeof value==='string'))]:[]}
@@ -137,7 +148,7 @@ function synchronizePairingCountdowns(){pairingRequests.forEach(item=>{const car
 function pairingEmptyMarkup(icon,title,text){return`<div class="pairing-empty"><div><div class="pairing-empty-icon" aria-hidden="true">${icon}</div><strong>${esc(title)}</strong><span>${esc(text)}</span></div></div>`}
 function renderPairings(error=null){const count=pairingRequests.length;if(pairingCount.textContent!==String(count))pairingCount.textContent=String(count);pairingCount.classList.toggle('hidden',count===0);if(error){pairingPanel.innerHTML=pairingEmptyMarkup(error.status===401||error.status===403?'⌾':'! ',error.status===401||error.status===403?'Administratorzugriff erforderlich':'Kopplungsanfragen nicht erreichbar',error.message);pairingRendered=true;return}if(!count){pairingPanel.innerHTML=pairingEmptyMarkup('✓','Keine offenen Kopplungsanfragen','Starte die Verbindung auf dem Apple TV. Neue Anfragen erscheinen hier automatisch.');pairingRendered=true;return}pairingPanel.innerHTML=`<div class="pairing-list">${pairingRequests.map(item=>{const capabilities=normalizedCapabilities(item),hasWrite=capabilities.length>0,expiry=pairingExpiry(item);return`<article class="pairing-card" data-pairing-card="${esc(item.session_id)}"><div class="pairing-top"><div class="pairing-icon" aria-hidden="true">▣</div><div><h3>${esc(item.device_name||'Apple TV')}</h3><div class="pairing-code-row"><code class="pairing-code">${esc(item.code)}</code><span class="pairing-time">${esc(requestedAt(item.created_at))}</span><span class="pairing-time" data-pairing-countdown data-expires-at="${expiry}" aria-live="off">${remainingText((expiry-Date.now())/1000)}</span></div><div class="permissions">${pairingPermissionBadges(item)}</div>${hasWrite?'<div class="pairing-warning">Dieses Gerät fordert zusätzliche Änderungsrechte an.</div>':''}</div></div><div class="pairing-actions"><label>Profil ab der ersten Verbindung<select data-pair-profile="${esc(item.session_id)}">${state?profileOptions("default"):''}</select></label><button class="button" type="button" data-pairing-approve="${esc(item.session_id)}">Zulassen</button><button class="button danger" type="button" data-pairing-reject="${esc(item.session_id)}">Ablehnen</button></div></article>`}).join('')}</div>`;pairingPanel.querySelectorAll('[data-pairing-approve]').forEach(button=>button.onclick=()=>actOnPairing(button.dataset.pairingApprove,'approve'));pairingPanel.querySelectorAll('[data-pairing-reject]').forEach(button=>button.onclick=()=>actOnPairing(button.dataset.pairingReject,'reject'));pairingRendered=true;updatePairingCountdowns()}
 function schedulePairingRefresh(delay=null){clearTimeout(pairingTimer);pairingTimer=null;if(document.hidden||!navigator.onLine||pairingAuthDenied)return;pairingTimer=setTimeout(()=>loadPairingRequests(),delay??(pairingRequests.length?10000:30000))}
-async function loadPairingRequests({manual=false}={}){if(pairingLoading)return;pairingLoading=true;clearTimeout(pairingTimer);pairingTimer=null;if(manual){refreshPairings.disabled=true;refreshPairings.textContent='Aktualisieren …'}try{const previous=pairingSignature(pairingRequests),payload=await api(pairingBase,{cache:'no-store'}),next=Array.isArray(payload.pairing_requests)?payload.pairing_requests.filter(item=>item&&item.status==='waiting'):[];pairingRequests=next;pairingLastUpdated=new Date();pairingAuthDenied=false;if(!pairingRendered||previous!==pairingSignature(next))renderPairings();else synchronizePairingCountdowns();updatePairingMeta()}catch(error){if(error.status===401||error.status===403){pairingRequests=[];pairingAuthDenied=true}if(!pairingRendered||pairingAuthDenied)renderPairings(error);updatePairingMeta();if(manual&&!pairingAuthDenied)notify('error','Aktualisierung fehlgeschlagen',error.message)}finally{pairingLoading=false;if(manual){refreshPairings.disabled=false;refreshPairings.textContent='Aktualisieren'}schedulePairingRefresh()}}
+async function loadPairingRequests({manual=false}={}){if(!state||pairingLoading)return;pairingLoading=true;clearTimeout(pairingTimer);pairingTimer=null;if(manual){refreshPairings.disabled=true;refreshPairings.textContent='Aktualisieren …'}try{const previous=pairingSignature(pairingRequests),payload=await api(pairingBase,{cache:'no-store'}),next=Array.isArray(payload.pairing_requests)?payload.pairing_requests.filter(item=>item&&item.status==='waiting'):[];pairingRequests=next;pairingLastUpdated=new Date();pairingAuthDenied=false;if(!pairingRendered||previous!==pairingSignature(next))renderPairings();else synchronizePairingCountdowns();updatePairingMeta()}catch(error){if(error.status===401||error.status===403){pairingRequests=[];pairingAuthDenied=true}if(!pairingRendered||pairingAuthDenied)renderPairings(error);updatePairingMeta();if(manual&&!pairingAuthDenied)notify('error','Aktualisierung fehlgeschlagen',error.message)}finally{pairingLoading=false;if(manual){refreshPairings.disabled=false;refreshPairings.textContent='Aktualisieren'}schedulePairingRefresh()}}
 async function actOnPairing(sessionID,action){const chosen=[...pairingPanel.querySelectorAll('[data-pair-profile]')].find(el=>el.dataset.pairProfile===sessionID)?.value;if(action==='approve'&&(!chosen||!state?.profiles.some(p=>p.id===chosen&&!lockedProfile(p)))){notify('error','Profil auswählen','Lade die Seite erneut.');return}const item=pairingRequests.find(request=>request.session_id===sessionID);if(!item)return;if(action==='approve'&&pairingHasWriteAccess(item)){const rights=normalizedCapabilities(item).map(value=>capabilityNames[value]||'Zusätzliches Recht').join(', ');if(!confirm(`„${item.device_name||'Apple TV'}“ zulassen? Zusätzlich angeforderte Rechte: ${rights}.`))return}clearTimeout(pairingTimer);pairingTimer=null;const card=[...pairingPanel.querySelectorAll('[data-pairing-card]')].find(element=>element.dataset.pairingCard===sessionID);if(card){card.setAttribute('aria-busy','true');card.querySelectorAll('button').forEach(button=>button.disabled=true)}try{await api(`${pairingBase}/${encodeURIComponent(sessionID)}/${action}`+(action==='approve'?'?profile_id='+encodeURIComponent(chosen):''),{method:'POST'});pairingRequests=pairingRequests.filter(request=>request.session_id!==sessionID);renderPairings();pairingLastUpdated=new Date();updatePairingMeta();schedulePairingRefresh();
 if(action==='approve'){
  try{await reload()}
@@ -219,20 +230,42 @@ function renderUsers(){
  userList.querySelectorAll('[data-user-access]').forEach(b=>b.onclick=()=>editUser(b.dataset.userAccess));
  userList.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>deleteProfile(b.dataset.delete));
 }
+function hasConfiguratorGrant(c){
+ return c.can_manage_configurator===true||c.configurator_suspended===true;
+}
 function grantButton(c){
  if(!normalizedCapabilities(c).includes('configuration:write'))return '';
- if(!canDelegate(state.profiles.find(p=>p.id===c.profile_id)))return '<div class="sub">Verwaltung nur mit einem uneingeschränkten Profil ohne Nutzerbindung.</div>';
- return `<button type="button" class="button secondary grant" aria-pressed="${!!c.can_manage_room_access}" data-grant="${esc(c.client_id)}">${c.can_manage_room_access?'Verwaltungsrecht entziehen':'Raumrechte verwalten'}</button>`;
+ const p=state.profiles.find(p=>p.id===c.profile_id);
+ if(!p||restricted(p))return '<div class="sub">Verwaltungsrechte erfordern ein Profil ohne Raum- oder Kamerabeschränkungen.</div>';
+ const id=esc(c.client_id),name=esc(deviceLabel(c));
+ if(c.configurator_suspended)return `<button type="button" class="button secondary grant paused" data-configurator-grant="${id}">Konfigurator pausiert · Recht entziehen</button>`;
+ if(lockedProfile(p))return '<div class="sub">Der Konfigurator erfordert ein aktives Nutzerkonto.</div>';
+ const rooms=canDelegate(p)?`<button type="button" class="button secondary grant" role="switch" aria-checked="${!!c.can_manage_room_access}" aria-label="Raumrechte verwalten mit ${name}" data-grant="${id}">Raumrechte verwalten</button>`:'';
+ return rooms+`<button type="button" class="button secondary grant" role="switch" aria-checked="${hasConfiguratorGrant(c)}" aria-label="Konfigurator für ${name}" aria-describedby="configuratorNotice" data-configurator-grant="${id}">Konfigurator</button>`;
 }
-async function toggleGrant(id){
+async function toggleGrant(button, configurator){
+ const id=configurator?button.dataset.configuratorGrant:button.dataset.grant;
  const c=state.clients.find(c=>c.client_id===id);
- if(!c)return;
- const grant=!c.can_manage_room_access;
- if(!confirm(grant?`„${deviceLabel(c)}“ darf Raumrechte ändern, Profile erstellen und Geräte zuweisen. Nutzerprofile und Profile mit Kamerabeschränkungen bleiben dem Core vorbehalten. Nur auf einem vertrauenswürdigen Gerät aktivieren. Fortfahren?`:`„${deviceLabel(c)}“ das Verwaltungsrecht entziehen?`))return;
- try {
-  await api('/api/couchmate/v2/admin/clients/'+encodeURIComponent(id),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_revision:state.revision,can_manage_room_access:grant})});
-  await reload();notify('ok',grant?'Verwaltung aktiviert':'Verwaltungsrecht entzogen',c.device_name);
- }catch(error){await reload();notify('error','Änderung fehlgeschlagen',error.message)}
+ if(!c||button.disabled)return;
+ const grant=configurator?!hasConfiguratorGrant(c):!c.can_manage_room_access;
+ const field=configurator?'can_manage_configurator':'can_manage_room_access';
+ const label=configurator?'Konfigurator':'Raumverwaltung';
+ const permission=configurator
+  ?'darf alle Geräte und Funktionen einschließlich neuer Kameras für CouchMate freigeben. Änderungen betreffen alle Profile. Individuelle Einschränkungen gelten weiter.'
+  :'darf Raumrechte ändern, Profile erstellen und Geräte zuweisen. Nutzerprofile und Profile mit Kamerabeschränkungen bleiben dem Core vorbehalten.';
+ if(!confirm(grant?`„${deviceLabel(c)}“ ${permission}\n\n${label} für dieses vertrauenswürdige Gerät aktivieren?`:`„${deviceLabel(c)}“ das Recht „${label}“ entziehen?`))return;
+ button.disabled=true;
+ try{
+  await api('/api/couchmate/v2/admin/clients/'+encodeURIComponent(id),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_revision:state.revision,[field]:grant})});
+ }catch(error){
+  button.disabled=false;
+  try{await reload()}catch{notify('error','Aktualisierung fehlgeschlagen','Lade die Seite erneut und prüfe die Rechte.');return}
+  notify('error','Änderung fehlgeschlagen',error.status===409?'Die Konfiguration wurde geändert. Prüfe die aktuellen Rechte.':error.message);
+  return;
+ }
+ try{await reload()}
+ catch{notify('error','Recht geändert','Lade die Seite erneut, um die aktuellen Rechte zu sehen.');return}
+ notify('ok',label+(grant?' aktiviert':' entzogen'),deviceLabel(c));
 }
 function editRooms(id){
  const p=state.profiles.find(p=>p.id===id);
@@ -292,6 +325,8 @@ function editAccess(p,user=null){
   if(transfers.length)warnings.push('Diese Geräte wechseln zum Profil von „'+title+'“: '+transfers.map(c=>deviceLabel(c)+' (bisher „'+previous(c)+'“)').join(', ')+'.');
   const managers=[...targets,...transfers].filter(c=>c.can_manage_room_access);
   if((limited||user)&&managers.length)warnings.push('Diese Geräte verlieren das Recht zur Verwaltung der Raumrechte: '+managers.map(deviceLabel).join(', ')+'.');
+  const configurators=[...transfers,...(limited?targets:[])].filter(hasConfiguratorGrant);
+  if(configurators.length)warnings.push('Diese Geräte verlieren den Zugriff auf den Konfigurator: '+configurators.map(deviceLabel).join(', ')+'.');
   accessWarning.textContent=warnings.join('\n');
   const body={expected_revision:revision,allowed_area_ids:rooms,allowed_camera_ids:ids};
   if(user)body.assign_client_ids=added;
@@ -355,7 +390,9 @@ profileGrid.innerHTML=regular.map(p=>`<article class="card"><div class="card-bod
  </div></article>`).join('');
 profileGrid.querySelectorAll('[data-rooms]').forEach(b=>b.onclick=()=>editRooms(b.dataset.rooms));profileGrid.querySelectorAll('[data-rename]').forEach(b=>b.onclick=()=>renameProfile(b.dataset.rename));profileGrid.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>deleteProfile(b.dataset.delete));
 clientPanel.innerHTML=state.clients.length?state.clients.map(c=>{const kind=clientKind(c),name=deviceLabel(c);return`<div class="client"><div><h3>${esc(name)}</h3><div class="sub">${esc(kind)} · Zuletzt verbunden: ${esc(c.last_seen||'Noch nicht')}</div></div><select aria-label="Profil für ${esc(name)}" data-client-profile="${esc(c.client_id)}">${profileOptions(c.profile_id)}</select><div class="client-actions">${grantButton(c)}<button class="button secondary" type="button" data-client-rename="${esc(c.client_id)}">Umbenennen</button><button class="button danger" type="button" data-client-delete="${esc(c.client_id)}" aria-label="${esc(kind)} ${esc(name)} löschen">Löschen</button></div></div>`}).join(''):'<div class="sub">Noch kein Apple TV und keine Companion App gekoppelt.</div>';
-clientPanel.querySelectorAll('[data-grant]').forEach(b=>b.onclick=()=>toggleGrant(b.dataset.grant));clientPanel.querySelectorAll('[data-client-profile]').forEach(s=>s.onchange=()=>assignProfile(s.dataset.clientProfile,s.value));clientPanel.querySelectorAll('[data-client-rename]').forEach(b=>b.onclick=()=>renameClient(b.dataset.clientRename));clientPanel.querySelectorAll('[data-client-delete]').forEach(b=>b.onclick=()=>deleteClient(b.dataset.clientDelete));
+clientPanel.querySelectorAll('[data-grant]').forEach(b=>b.onclick=()=>toggleGrant(b, false));
+clientPanel.querySelectorAll('[data-configurator-grant]').forEach(b=>b.onclick=()=>toggleGrant(b, true));
+clientPanel.querySelectorAll('[data-client-profile]').forEach(s=>s.onchange=()=>assignProfile(s.dataset.clientProfile,s.value));clientPanel.querySelectorAll('[data-client-rename]').forEach(b=>b.onclick=()=>renameClient(b.dataset.clientRename));clientPanel.querySelectorAll('[data-client-delete]').forEach(b=>b.onclick=()=>deleteClient(b.dataset.clientDelete));
 const home=state.home_background||null,homeRevision=home?.revision!=null?` · Revision ${home.revision}`:'';homeBackgroundStatus.textContent=home?`Aktiv für alle Räume ohne eigenes Bild${homeRevision}`:'Kein eigenes Bild · CouchMate verwendet den generierten Hintergrund.';homeBackgroundLabel.textContent=home?'Bild ersetzen':'Bild auswählen';removeHomeBackground.disabled=!home;homeBackgroundPreview.classList.toggle('generated',!home);homeBackgroundPreview.innerHTML=`<span>${home?'Vorschau wird geladen …':'Generierter CouchMate-Hintergrund'}</span>`;
 if(home)loadPreview(home,'homeBackgroundPreview','global','Zuhause-Hintergrund');
 backgroundGrid.innerHTML=state.areas.map(a=>{const source=backgroundSource(a),hasOverride=source==='area',revision=a.background?.revision;const detail=source==='area'?`Nur für diesen Raum${revision?' · Revision '+esc(revision):''}`:source==='home'?`Vom Zuhause-Hintergrund übernommen${revision?' · Revision '+esc(revision):''}`:'Kein eigenes Bild gespeichert';return `<article class="card"><div class="preview ${source==='generated'?'generated':''}" id="preview-${esc(a.id)}" role="img" aria-label="Hintergrundvorschau für ${esc(a.name)}"><span>${a.background?'Vorschau wird geladen …':'Generierter CouchMate-Hintergrund'}</span></div><div class="card-body"><div class="card-top"><div><h3>${esc(a.name)}</h3><span class="badge ${source}">${sourceLabel(source)}</span></div></div><div class="sub" style="margin-top:11px">${detail}</div><div class="actions"><input class="file" id="file-${esc(a.id)}" data-file="${esc(a.id)}" type="file" accept="image/jpeg,image/png" aria-label="Eigenes Hintergrundbild für ${esc(a.name)} auswählen"><label class="button secondary" for="file-${esc(a.id)}">${hasOverride?'Bild ersetzen':'Eigenes Bild wählen'}</label><button class="button danger" type="button" data-remove-bg="${esc(a.id)}" ${hasOverride?'':'disabled'} title="${hasOverride?'Eigenes Raumbild entfernen und den verfügbaren Hintergrund übernehmen':'Für diesen Raum ist kein eigenes Bild gespeichert'}">Raumbild entfernen</button></div></div></article>`}).join('');
@@ -371,7 +408,9 @@ async function deleteProfile(id){
   notify('error','Profil ist noch zugewiesen','Weise den Geräten zuerst ein anderes Profil zu.');
   return;
  }
- const effect=profile.ha_user_id?'Das Konto in Home Assistant bleibt bestehen.':assigned?'Zugewiesene Geräte wechseln zum Standardprofil.':'';
+ const configurators=state.clients.filter(c=>c.profile_id===id&&hasConfiguratorGrant(c));
+ const effect=profile.ha_user_id?'Das Konto in Home Assistant bleibt bestehen.':assigned?'Zugewiesene Geräte wechseln zum Standardprofil.'+
+  (configurators.length?'\nDiese Geräte verlieren den Zugriff auf den Konfigurator: '+configurators.map(deviceLabel).join(', ')+'.':''):'';
  if(!confirm(`Profil „${profileLabel(profile)}“ löschen? ${effect}`))return;
  try{
   await api('/api/couchmate/v2/admin/profiles/'+encodeURIComponent(id),{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_revision:state.revision})});
@@ -383,9 +422,11 @@ async function assignProfile(clientID,profileID){
  if(!c||!p||lockedProfile(p)){render();return}
  const previous=state.profiles.find(p=>p.id===c.profile_id);
  const losesGrant=c.can_manage_room_access&&!canDelegate(p);
+ const losesConfigurator=hasConfiguratorGrant(c)&&profileID!==c.profile_id;
  const message=`„${deviceLabel(c)}“ von „${profileLabel(previous)}“ zu „${profileLabel(p)}“ wechseln?`+
-  (losesGrant?'\nDieses Gerät verliert mit dem Profilwechsel das Recht zur Verwaltung der Raumrechte.':'');
- if((p.ha_user_id||previous?.ha_user_id||losesGrant)&&!confirm(message)){render();return}
+  (losesGrant?'\nDieses Gerät verliert mit dem Profilwechsel das Recht zur Verwaltung der Raumrechte.':'')+
+  (losesConfigurator?'\nDieses Gerät verliert den Zugriff auf den Konfigurator.':'');
+ if((p.ha_user_id||previous?.ha_user_id||losesGrant||losesConfigurator)&&!confirm(message)){render();return}
  try{
   await api('/api/couchmate/v2/admin/clients/'+encodeURIComponent(clientID)+'/profile',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({profile_id:profileID,expected_revision:state.revision})});
   await reload();notify('ok','Profil zugewiesen','Die Änderung wird beim nächsten Abgleich übernommen.');
@@ -402,7 +443,11 @@ async function removeBackground(areaID){const area=state.areas.find(item=>item.i
 async function previewBlob(url){if(!previewBlobs.has(url))previewBlobs.set(url,(async()=>{const response=await fetch(url,{headers:auth()});if(response.status===401||response.status===403)throw new Error('AUTH');if(!response.ok)throw new Error(`HTTP ${response.status}`);return response.blob()})());return previewBlobs.get(url)}
 async function loadPreview(background,previewID,cacheKey,label){const generation=renderGeneration,preview=document.getElementById(previewID),url=background?.admin_preview_url;if(!preview||!url)return;try{const blob=await previewBlob(url);if(generation!==renderGeneration)return;const previous=objectURLs.get(cacheKey);if(previous)URL.revokeObjectURL(previous);const objectURL=URL.createObjectURL(blob);objectURLs.set(cacheKey,objectURL);preview.classList.remove('generated');preview.innerHTML=`<img alt="" aria-hidden="true" src="${objectURL}">`}catch(_){if(generation!==renderGeneration)return;preview.innerHTML=`<span>Vorschau für ${esc(label)} nicht verfügbar</span>`}}
 homeBackgroundFile.onchange=()=>uploadHomeBackground(homeBackgroundFile.files?.[0]);removeHomeBackground.onclick=removeGlobalBackground;refreshPairings.onclick=()=>loadPairingRequests({manual:true});document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(pairingTimer);pairingTimer=null}else loadPairingRequests()});window.addEventListener('online',()=>{updatePairingMeta();loadPairingRequests()});window.addEventListener('offline',()=>{clearTimeout(pairingTimer);pairingTimer=null;updatePairingMeta()});window.addEventListener('beforeunload',()=>{clearTimeout(pairingTimer);clearInterval(pairingCountdownTimer);clearObjectURLs()});pairingCountdownTimer=setInterval(updatePairingCountdowns,1000);
-loadPairingRequests();reload().catch(error=>{userList.textContent='Nutzer konnten nicht geladen werden.';notify('error','Verwaltung konnte nicht geladen werden',error.message)});
+/*CORE_PAGE_LOAD*/
+loadCorePage(configurationURL,snapshot=>{
+ applyConfiguration(snapshot);
+ loadPairingRequests();
+});
 </script></body></html>'''
 
 

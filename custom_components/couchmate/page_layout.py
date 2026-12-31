@@ -115,6 +115,24 @@ h3 { font-size: 19px; margin: 0; }
   outline: 3px solid var(--accent);
   outline-offset: 3px;
 }
+.core-load:not([hidden]) ~ * { display: none !important; }
+.core-load {
+  max-width: 720px;
+  margin: 12px auto;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: clamp(18px, 4vw, 32px);
+}
+.core-load h2 { font-size: clamp(21px, 4vw, 26px); margin: 0; }
+.core-load p { margin: 10px 0 0; }
+.core-load p:empty { display: none; }
+.core-load-actions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 22px; }
+.core-load .button { text-decoration: none; text-align: center; min-height: 44px; }
+.core-load a:not([hidden]) + button { background: var(--surface2); color: inherit; border: 1px solid var(--line); }
+@media (max-width: 540px) {
+  .core-load-actions .button { width: 100%; }
+}
 @media (max-width: 1200px) {
   .top { flex-direction: column; gap: 22px; }
   .top-actions { width: 100%; flex-direction: row; align-items: center; justify-content: space-between; }
@@ -136,6 +154,164 @@ h3 { font-size: 19px; margin: 0; }
 }
 """
 
+_LOAD_NOTICE = """
+<section class="core-load" id="coreLoad" aria-labelledby="coreLoadTitle">
+  <div role="status" aria-live="polite" aria-atomic="true">
+    <h2 id="coreLoadTitle">Einstellungen werden geladen …</h2>
+    <p class="sub" id="coreLoadHelp"></p>
+  </div>
+  <div class="core-load-actions" hidden>
+    <a class="button" href="/" target="_blank" rel="noopener noreferrer">Home Assistant öffnen</a>
+    <button class="button" type="button">Erneut versuchen</button>
+  </div>
+</section>
+"""
+
+_LOAD_SCRIPT = r"""
+// Only retry the initial read. Never refresh an editor or replay a write.
+function loadCorePage(url, apply) {
+    const notice = document.getElementById('coreLoad');
+    const actions = notice.querySelector('.core-load-actions');
+    const retry = actions.querySelector('button');
+    const listeners = new AbortController();
+    const options = {signal: listeners.signal};
+    let loading = false;
+    let deniedSession = null;
+    function show(title, help, login = false) {
+        notice.querySelector('h2').textContent = title;
+        notice.querySelector('p').textContent = help;
+        actions.querySelector('a').hidden = !login;
+        actions.hidden = false;
+    }
+    async function attempt() {
+        if (loading || notice.hidden) return;
+        loading = true;
+        deniedSession = null;
+        retry.disabled = true;
+        retry.textContent = 'Wird geladen …';
+        const headers = auth();
+        let response;
+        try {
+            response = await fetch(url, {headers, cache:'no-store'});
+            if (response.status === 401 || response.status === 403) {
+                deniedSession = headers.Authorization || '';
+                if (response.status === 401) {
+                    show('In Home Assistant anmelden',
+                         'Die Kopplung der Companion App meldet dich in Safari nicht an. Öffne Home Assistant in diesem Browser, melde dich als Administrator an und kehre zu diesem Tab zurück.', true);
+                } else {
+                    show('Administratorrechte erforderlich',
+                         'Für diese Einstellungen brauchst du ein Home-Assistant-Konto mit Administratorrechten. Wechsle in Home Assistant das Konto und kehre zu diesem Tab zurück.', true);
+                }
+                return;
+            }
+            if (!response.ok) {
+                show('Einstellungen nicht verfügbar', `Home Assistant antwortet mit HTTP ${response.status}. Prüfe, ob CouchMate Core geladen ist.`);
+                return;
+            }
+            apply(await response.json());
+            notice.hidden = true;
+            listeners.abort();
+        } catch {
+            if (!response) show('Home Assistant nicht erreichbar', 'Prüfe deine Netzwerkverbindung und ob Home Assistant erreichbar ist.');
+            else show('Einstellungen konnten nicht geladen werden', 'Prüfe, ob CouchMate Core in Home Assistant geladen ist.');
+        } finally {
+            retry.disabled = false;
+            retry.textContent = 'Erneut versuchen';
+            loading = false;
+            // Login in the other tab can finish while this request is pending.
+            if (deniedSession !== null) resume();
+        }
+    }
+    function resume() {
+        if (document.hidden || deniedSession === null) return;
+        const current = auth().Authorization;
+        if (current && current !== deniedSession) attempt();
+    }
+    retry.addEventListener('click', attempt, options);
+    window.addEventListener('focus', resume, options);
+    window.addEventListener('storage', event => { if (event.key === 'hassTokens') resume(); }, options);
+    document.addEventListener('visibilitychange', resume, options);
+    attempt();
+}
+"""
+
+_BROWSER_CONFIG = r"""
+const auth=()=>{try{const t=JSON.parse(localStorage.getItem('hassTokens')||'{}');return t.access_token?{'Authorization':'Bearer '+t.access_token}:{} }catch(e){return {}}};
+async function api(url,options={}){options.headers={...(options.headers||{}),...auth()};const r=await fetch(url,options);if(r.status===401||r.status===403)throw new Error('AUTH');if(!r.ok)throw new Error('HTTP '+r.status);return r}
+const configRoute=()=>new URL(location.href);
+const pushConfigRoute=url=>history.pushState({},'',url);
+const reloadConfig=()=>location.reload();
+"""
+
+_COMPANION_STYLES = """
+/* WebKit sits below the native title bar. Keep the editor in reach on a phone. */
+.wrap { max-width: 1080px; padding: 12px 16px 98px; }
+.top { position: static; flex-direction: row; align-items: center; gap: 12px; padding: 0; }
+.core-logo { width: 52px; height: 52px; margin: 0; }
+.page-heading > :not(.core-logo) { display: none; }
+.top-actions { flex: 1; min-width: 0; display: block; }
+.nav { padding: 4px; gap: 4px; }
+.nav a { flex: 1 1 auto; padding: 12px 5px; font-size: 15px; }
+#save { position: fixed; z-index: 6; left: 16px; right: 16px; bottom: 12px;
+  margin: auto; width: calc(100% - 32px); max-width: 1048px; min-height: 48px;
+  box-shadow: 0 0 0 12px var(--bg), 0 0 24px 12px var(--bg); }
+body:has(.core-load:not([hidden])) #save { visibility: hidden; }
+.toast { z-index: 7; bottom: 88px; }
+.config-tabs { top: 0; gap: 4px; padding: 5px; border-radius: 16px; margin: 14px 0 0; }
+.config-tabs button { font-size: 14px; padding: 6px 4px; min-height: 44px; }
+.section { margin-top: 20px; }
+.config-panel { padding: 16px; margin-bottom: 16px; }
+.crumb { margin: 6px 0 16px; }
+@media(max-width:760px) {
+  .config-tabs { grid-template-columns: repeat(4,minmax(0,1fr)); }
+  .config-tabs button:nth-child(-n+3) { grid-column: span 2; }
+  .config-tabs [data-config-tab="energy"] { grid-column: span 1; }
+  .list-toolbar { gap: 10px; }
+}
+@media(max-height:500px) { .config-tabs { position: static; } }
+"""
+
+_COMPANION_CONFIG = r"""
+// WebKit receives a document and the results of these two specific operations.
+// Only the app can construct a URL, authorize the request or choose the method.
+const sendToCompanion=message=>window.webkit.messageHandlers.couchmate.postMessage(message);
+let routeInApp=new URL(document.baseURI);
+const configRoute=()=>new URL(routeInApp);
+const pushConfigRoute=url=>{routeInApp=url};
+const reloadConfig=()=>sendToCompanion({action:'reload'});
+window.couchMateHasChanges=()=>!!data && savedSelection!==undefined && JSON.stringify(buildSelectionModel())!==savedSelection;
+async function api(url,options) {
+    if(url!=='/api/couchmate/configurator/save'||options.method!=='POST')throw new Error('Ungültige Aktion');
+    let response;
+    try { response=await sendToCompanion({action:'save',body:options.body}); }
+    catch(error) {
+        if(error.message.includes('409'))throw new Error('HTTP 409');
+        throw new Error('Prüfe die Verbindung zum Core und versuche es erneut.');
+    }
+    return {json:async()=>JSON.parse(response)};
+}
+function loadCorePage(_,apply) {
+    const notice=document.getElementById('coreLoad');
+    const actions=notice.querySelector('.core-load-actions');
+    const retry=actions.querySelector('button');
+    async function read() {
+        if(retry.disabled)return;
+        retry.disabled=true;
+        try {
+            const result=await sendToCompanion({action:'load'});
+            apply(JSON.parse(result));
+            notice.hidden=true;
+        } catch {
+            notice.querySelector('h2').textContent='Einstellungen nicht verfügbar';
+            notice.querySelector('p').textContent='Prüfe die Verbindung zum Core und versuche es erneut.';
+            actions.hidden=false;
+        } finally { retry.disabled=false; }
+    }
+    retry.onclick=read;
+    read();
+}
+"""
+
 _PAGES = {
     "configurator": ("Geräte & Funktionen", "Räume, Quellen und Funktionen"),
     "flow": ("Flow-Leiste", "Vorschläge und eigene Inhalte unter der Hero Card"),
@@ -146,7 +322,7 @@ _PAGES = {
 }
 
 
-def render_page(document: str, section: str) -> str:
+def render_page(document: str, section: str, *, companion: bool = False) -> str:
     """Apply the same header and styles without changing each page's controls."""
     title, description = _PAGES[section]
     links = "".join(
@@ -154,10 +330,11 @@ def render_page(document: str, section: str) -> str:
         + (' aria-current="page"' if key == section else "")
         + f'>{escape(label)}</a>'
         for key, (label, _) in _PAGES.items()
+        if not companion or key != "management"
         for href in ["/couchmate/configurator?section=flow" if key == "flow" else f"/couchmate/{key}"]
     )
     action = (
-        '<button id="save" class="primary" type="button">Auswahl speichern</button>'
+        '<button id="save" class="primary" type="button" disabled>Auswahl speichern</button>'
         if section in ("configurator", "flow")
         else ""
     )
@@ -168,6 +345,18 @@ def render_page(document: str, section: str) -> str:
         '</div><div class="top-actions"><nav class="nav" aria-label="Core-Bereiche">'
         f'{links}</nav>{action}</div></header>'
     )
+    notice = _LOAD_NOTICE
+    if companion:
+        # A local, self-contained WebKit document. No HA login or external sites.
+        notice = "\n".join(line for line in notice.splitlines() if 'href="/"' not in line)
+        document = document.replace(
+            "<head>", """<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; frame-src 'none'; base-uri 'none'">""", 1
+        )
+    styles = PAGE_STYLES + (_COMPANION_STYLES if companion else "")
     return document.replace(
-        "<!--CORE_PAGE_STYLES-->", f"<style>{PAGE_STYLES}</style>"
-    ).replace("<!--CORE_PAGE_HEADER-->", header)
+        "<!--CORE_PAGE_STYLES-->", f"<style>{styles}</style>"
+    ).replace("<!--CORE_PAGE_HEADER-->", header + notice).replace(
+        "/*CORE_PAGE_LOAD*/", "" if companion else _LOAD_SCRIPT
+    ).replace(
+        "/*CORE_CONFIG_TRANSPORT*/", _COMPANION_CONFIG if companion else _BROWSER_CONFIG
+    )

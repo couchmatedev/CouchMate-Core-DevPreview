@@ -8,6 +8,7 @@ from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
 
+from . import configuration_api as client_api
 from .const import (
     DOMAIN,
     CONF_AREAS,
@@ -25,6 +26,7 @@ from .const import (
 )
 from .storage import async_save_entities
 from .page_layout import render_page
+from .room_access import client_areas
 from .favorite_rooms import room_suggestions, selection_with_favorites
 from .flow import normalize_flow_mode
 from .energy_dashboard import energy_enabled
@@ -124,11 +126,37 @@ async def _save_default_profile_hero_configuration(
 
 
 def _admin_required(request) -> web.Response | None:
-    """Keep the global CouchMate selection restricted to HA administrators."""
+    """Keep the Home Assistant routes restricted to HA administrators."""
     user = request.get("hass_user")
     if user is not None and getattr(user, "is_admin", False):
         return None
     return web.json_response({"error": "admin_required"}, status=403)
+
+
+async def _configurator_access(request, previous=None):
+    """Recheck the device, its HA account and the independent administrator grant."""
+    hass = request.app["hass"]
+    runtime = hass.data.get(DOMAIN, {})
+    configuration = runtime.get(CONFIGURATION_MANAGER)
+    client_id = await client_api._client_id(request)
+    if (client_id is None or configuration is None
+            or runtime is not hass.data.get(DOMAIN)
+            or configuration is not client_api._configuration(hass)):
+        return None, client_api._error("unauthorized", 401)
+    pairing = client_api._pairing(hass)
+    if not pairing.client_has_capability(client_id, "configuration:write"):
+        return None, client_api._error("capability_required", 403)
+    if (not configuration.manages_configurator(client_id)
+            or client_areas(hass, client_id) is not None):
+        return None, client_api._error("configurator_required", 403)
+
+    # A new assignment can itself be unrestricted. Never apply a pending
+    # save to a different profile, account or integration instance.
+    identity = (pairing, configuration, client_id, configuration.room_access(client_id)[0],
+                configuration.client_user_id(client_id))
+    if previous is not None and identity != previous:
+        return None, client_api._error("configurator_access_changed", 403)
+    return identity, None
 
 
 def _apply_selection(hass, data):
@@ -201,16 +229,8 @@ class CouchMateConfiguratorView(HomeAssistantView):
         return web.Response(text=HTML, content_type="text/html")
 
 
-class CouchMateConfiguratorDataView(HomeAssistantView):
-    url = "/api/couchmate/configurator/data"
-    name = "api:couchmate:configurator:data"
-    requires_auth = True
-
-    async def get(self, request):
-        denied = _admin_required(request)
-        if denied is not None:
-            return denied
-        hass = request.app["hass"]
+class _ConfiguratorData:
+    def _data(self, hass):
         areas = ar.async_get(hass)
         devices = dr.async_get(hass)
         entities = er.async_get(hass)
@@ -440,21 +460,25 @@ class CouchMateConfiguratorDataView(HomeAssistantView):
         })
 
 
-class CouchMateConfiguratorSaveView(HomeAssistantView):
-    url = "/api/couchmate/configurator/save"
-    name = "api:couchmate:configurator:save"
-    requires_auth = True
-
-    async def post(self, request):
-        denied = _admin_required(request)
-        if denied is not None:
-            return denied
+class _ConfiguratorSave:
+    async def _save(self, request, *, client=None):
         hass = request.app["hass"]
-        payload = await request.json()
+        try:
+            payload = await request.json()
+        except (ValueError, TypeError):
+            return web.json_response({"error": "invalid_request"}, status=400)
+        if client is not None:
+            _, denied = await _configurator_access(request, client)
+            if denied is not None:
+                return denied
         if not isinstance(payload, dict):
             return web.json_response({"error": "invalid_request"}, status=400)
         lock = hass.data[DOMAIN].setdefault("configurator_save_lock", asyncio.Lock())
         async with lock:
+            if client is not None:
+                _, denied = await _configurator_access(request, client)
+                if denied is not None:
+                    return denied
             if "favorites" in payload:
                 if set(payload) != {"favorites"}:
                     return web.json_response({"error": "invalid_request"}, status=400)
@@ -465,7 +489,9 @@ class CouchMateConfiguratorSaveView(HomeAssistantView):
 
     async def _save_selection(self, hass, payload):
         raw_model = dict(payload["selection_model"])
-        raw_areas = dict(raw_model.get("areas", {}))
+        raw_areas = raw_model.get("areas", {})
+        if not isinstance(raw_areas, dict):
+            return web.json_response({"error": "invalid_selection"}, status=400)
 
         entity_registry = er.async_get(hass)
         device_registry = dr.async_get(hass)
@@ -508,6 +534,10 @@ class CouchMateConfiguratorSaveView(HomeAssistantView):
             area_id = str(area_id)
             if area_registry.async_get_area(area_id) is None or not isinstance(raw_area, dict):
                 continue
+            if (not isinstance(raw_area.get("devices", {}), dict)
+                    or not isinstance(raw_area.get("hero_order", []), list)
+                    or not isinstance(raw_area.get("flow_entities", []), list)):
+                return web.json_response({"error": "invalid_selection"}, status=400)
             area_cfg: dict = {"devices": {}}
             previous = hass.data[DOMAIN]["selection_model"].get("areas", {}).get(area_id, {})
             if previous.get("auto_media") is False:
@@ -547,7 +577,7 @@ class CouchMateConfiguratorSaveView(HomeAssistantView):
                 climates[area_id] = str(climate)
                 area_cfg["climate"] = str(climate)
 
-            for device_id, raw_device in dict(raw_area.get("devices", {})).items():
+            for device_id, raw_device in raw_area.get("devices", {}).items():
                 device_id = str(device_id)
                 device = device_registry.async_get(device_id)
                 if device is None or not isinstance(raw_device, dict):
@@ -559,6 +589,8 @@ class CouchMateConfiguratorSaveView(HomeAssistantView):
                     continue
                 if mode != "entities":
                     continue
+                if not isinstance(raw_device.get("entities", []), list):
+                    return web.json_response({"error": "invalid_selection"}, status=400)
                 valid_entities: list[str] = []
                 for entity_id in raw_device.get("entities", []):
                     entity_id = str(entity_id)
@@ -755,10 +787,73 @@ class CouchMateConfiguratorSaveView(HomeAssistantView):
         })
 
 
+class CouchMateConfiguratorDataView(_ConfiguratorData, HomeAssistantView):
+    url = "/api/couchmate/configurator/data"
+    name = "api:couchmate:configurator:data"
+    requires_auth = True
+
+    async def get(self, request):
+        denied = _admin_required(request)
+        if denied is not None:
+            return denied
+        return self._data(request.app["hass"])
+
+
+class CouchMateConfiguratorSaveView(_ConfiguratorSave, HomeAssistantView):
+    url = "/api/couchmate/configurator/save"
+    name = "api:couchmate:configurator:save"
+    requires_auth = True
+
+    async def post(self, request):
+        denied = _admin_required(request)
+        if denied is not None:
+            return denied
+        return await self._save(request)
+
+
+class V2ClientConfiguratorPageView(HomeAssistantView):
+    url = "/api/couchmate/v2/client/configurator/page"
+    name = "api:couchmate:v2:client:configurator:page"
+    requires_auth = False
+
+    async def get(self, request):
+        _, denied = await _configurator_access(request)
+        if denied is not None:
+            return client_api._no_store(denied)
+        return client_api._no_store(self.json({"html": companion_html()}))
+
+
+class V2ClientConfiguratorDataView(_ConfiguratorData, HomeAssistantView):
+    url = "/api/couchmate/v2/client/configurator/data"
+    name = "api:couchmate:v2:client:configurator:data"
+    requires_auth = False
+
+    async def get(self, request):
+        _, denied = await _configurator_access(request)
+        if denied is not None:
+            return client_api._no_store(denied)
+        return client_api._no_store(self._data(request.app["hass"]))
+
+
+class V2ClientConfiguratorSaveView(_ConfiguratorSave, HomeAssistantView):
+    url = "/api/couchmate/v2/client/configurator/save"
+    name = "api:couchmate:v2:client:configurator:save"
+    requires_auth = False
+
+    async def post(self, request):
+        client, denied = await _configurator_access(request)
+        if denied is not None:
+            return client_api._no_store(denied)
+        return client_api._no_store(await self._save(request, client=client))
+
+
 async def async_setup_configurator(hass):
     hass.http.register_view(CouchMateConfiguratorView())
     hass.http.register_view(CouchMateConfiguratorDataView())
     hass.http.register_view(CouchMateConfiguratorSaveView())
+    hass.http.register_view(V2ClientConfiguratorPageView())
+    hass.http.register_view(V2ClientConfiguratorDataView())
+    hass.http.register_view(V2ClientConfiguratorSaveView())
 
 
 HTML = r'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CouchMate Core Dev Preview – Geräte &amp; Funktionen</title><style>
@@ -979,8 +1074,7 @@ function deviceKind(device){
   return 'default';
 }
 const esc=v=>String(v??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
-const auth=()=>{try{const t=JSON.parse(localStorage.getItem('hassTokens')||'{}');return t.access_token?{'Authorization':'Bearer '+t.access_token}:{} }catch(e){return {}}};
-async function api(url,options={}){options.headers={...(options.headers||{}),...auth()};const r=await fetch(url,options);if(r.status===401||r.status===403)throw new Error('AUTH');if(!r.ok)throw new Error('HTTP '+r.status);return r}
+/*CORE_CONFIG_TRANSPORT*/
 function showToast(type,title,text){toast.className='toast '+type;toast.innerHTML=`<strong>${esc(title)}</strong><span>${esc(text)}</span>`;clearTimeout(showToast.timer);showToast.timer=setTimeout(()=>toast.classList.add('hidden'),6000)}
 let activeConfigTab='rooms';
 const configTabNames=new Set(['rooms','climate','security','devices','energy']);
@@ -1047,10 +1141,10 @@ function showConfigTab(tab,roomID,recordHistory=false){
     renderRoomSelectors();
     updateConfigTabState(tab);
     if(recordHistory){
-        const url=new URL(location.href);url.searchParams.delete('section');
+        const url=configRoute();url.searchParams.delete('section');
         if(tab==='rooms')url.searchParams.delete('tab');else url.searchParams.set('tab',tab);
         if(area)url.searchParams.set('room',area.id);else url.searchParams.delete('room');
-        history.pushState({},'',url);
+        pushConfigRoute(url);
     }
     window.scrollTo({top:0});
 }
@@ -1116,9 +1210,9 @@ function showCoreSection(section){
     document.querySelectorAll('.nav a[data-core-section]').forEach(link=>{if(link.dataset.coreSection===section)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current')});
 }
 function navigateCore(section,roomID){
-    const url=new URL(location.href);
+    const url=configRoute();
     if(section==='flow')url.searchParams.set('section','flow');else url.searchParams.delete('section');
-    history.pushState({},'',url);
+    pushConfigRoute(url);
     if(section==='flow')renderFlowPage(roomID);else showConfigTab(activeConfigTab,roomID||area?.id);
     window.scrollTo({top:0});
 }
@@ -1366,7 +1460,7 @@ favoriteUI.applyFavorites.onclick=async()=>{
         const r=await api('/api/couchmate/configurator/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({favorites})});
         const result=await r.json();
         if(!result.success)throw new Error('SAVE');
-        location.reload();
+        await reloadConfig();
     }catch(error){
         ui.favoriteAlert.textContent=error.message==='HTTP 409'?'Die Räume oder Lichter haben sich geändert. Lade die Seite neu und prüfe die Vorschläge erneut.':
             error.message==='AUTH'?'Bitte melde dich in Home Assistant als Administrator an.':'Die Favoriten konnten nicht gespeichert werden. Prüfe die Verbindung und lade die Seite neu.';
@@ -1499,16 +1593,23 @@ function buildSelectionModel(){
     return model;
 }
 setupConfigTabs();
-api('/api/couchmate/configurator/data').then(r=>r.json()).then(j=>{data=j;selected.energyEnabled=j.energy_dashboard?.enabled===true;selected.securityEnabled=j.security_dashboard?.enabled===true;selected.securityAlarms=[...new Set(j.security_dashboard?.alarm_entity_ids||[])];selected.securityCameras=[...new Set(j.security_dashboard?.camera_entity_ids||[])];selected.securityContacts=[...new Set(j.security_dashboard?.contact_entity_ids||[])];selected.weather=j.weather_entity??null;selected.thermostatStyle=j.thermostat_card_style??'full';selected.showRoomName=j.show_room_name??true;selected.showRoomClimate=j.show_room_climate??true;for(const a of data.areas){if(a.temperature_entity)selected.temperatures[a.id]=a.temperature_entity;if(a.humidity_entity)selected.humidities[a.id]=a.humidity_entity;if(a.climate_entity)selected.climates[a.id]=a.climate_entity;const heroLayout=a.hero_layout||{};selected.layouts[a.id]={device_card_style:heroLayout.device_card_style||'bubble',camera_card_style:heroLayout.camera_card_style||'large',media_card_style:heroLayout.media_card_style||'transport'};if(heroLayout.thermostat_card_style)selected.thermostatStyles[a.id]=heroLayout.thermostat_card_style;else if(a.thermostat_card_style)selected.thermostatStyles[a.id]=a.thermostat_card_style;selected.orders[a.id]=a.hero_order||[];selected.right[a.id]=[...new Set(a.hero_right_entities||[])].slice(0,12);selected.flows[a.id]=[...new Set(a.flow_entities||[])].slice(0,3);selected.timers[a.id]=[...new Set(a.timer_entities||[])];selected.washdata[a.id]=[...new Set(a.washdata_devices||[])];selected.flowModes[a.id]=['automatic','custom','hidden'].includes(a.flow_mode)?a.flow_mode:'automatic';for(const d of a.devices){const ids=new Set(d.entities.filter(e=>e.selected).map(e=>e.entity_id));if(d.selection_mode==='all')selected.devices.set(d.id,{mode:'all',entities:new Set()});else if(ids.size)selected.devices.set(d.id,{mode:'entities',entities:ids})}}
+/*CORE_PAGE_LOAD*/
+if(configRoute().searchParams.get('section')==='flow')showCoreSection('flow');
+loadCorePage('/api/couchmate/configurator/data',j=>{
+if(!Array.isArray(j?.areas))throw new Error('Invalid configuration');
+data=j;selected.energyEnabled=j.energy_dashboard?.enabled===true;selected.securityEnabled=j.security_dashboard?.enabled===true;selected.securityAlarms=[...new Set(j.security_dashboard?.alarm_entity_ids||[])];selected.securityCameras=[...new Set(j.security_dashboard?.camera_entity_ids||[])];selected.securityContacts=[...new Set(j.security_dashboard?.contact_entity_ids||[])];selected.weather=j.weather_entity??null;selected.thermostatStyle=j.thermostat_card_style??'full';selected.showRoomName=j.show_room_name??true;selected.showRoomClimate=j.show_room_climate??true;for(const a of data.areas){if(a.temperature_entity)selected.temperatures[a.id]=a.temperature_entity;if(a.humidity_entity)selected.humidities[a.id]=a.humidity_entity;if(a.climate_entity)selected.climates[a.id]=a.climate_entity;const heroLayout=a.hero_layout||{};selected.layouts[a.id]={device_card_style:heroLayout.device_card_style||'bubble',camera_card_style:heroLayout.camera_card_style||'large',media_card_style:heroLayout.media_card_style||'transport'};if(heroLayout.thermostat_card_style)selected.thermostatStyles[a.id]=heroLayout.thermostat_card_style;else if(a.thermostat_card_style)selected.thermostatStyles[a.id]=a.thermostat_card_style;selected.orders[a.id]=a.hero_order||[];selected.right[a.id]=[...new Set(a.hero_right_entities||[])].slice(0,12);selected.flows[a.id]=[...new Set(a.flow_entities||[])].slice(0,3);selected.timers[a.id]=[...new Set(a.timer_entities||[])];selected.washdata[a.id]=[...new Set(a.washdata_devices||[])];selected.flowModes[a.id]=['automatic','custom','hidden'].includes(a.flow_mode)?a.flow_mode:'automatic';for(const d of a.devices){const ids=new Set(d.entities.filter(e=>e.selected).map(e=>e.entity_id));if(d.selection_mode==='all')selected.devices.set(d.id,{mode:'all',entities:new Set()});else if(ids.size)selected.devices.set(d.id,{mode:'entities',entities:ids})}}
 for(const room of data.areas){
     if(room.has_profile_order)originalControls.set(room.id,JSON.stringify(normalizedHeroOrder(room).map(e=>e.entity_id)));
 }
-savedSelection=JSON.stringify(buildSelectionModel());favoriteUI.suggestFavorites.disabled=false;renderAreas();const route=new URL(location.href);if(route.searchParams.get('section')==='flow')renderFlowPage(route.searchParams.get('room'));else showConfigTab(route.searchParams.get('tab')||'rooms',route.searchParams.get('room'))}).catch(e=>showToast('error','Konfigurator konnte nicht geladen werden',e.message==='AUTH'?'Öffne die Seite im selben Browser, in dem du bei Home Assistant angemeldet bist.':e.message));
+savedSelection=JSON.stringify(buildSelectionModel());favoriteUI.suggestFavorites.disabled=false;renderAreas();const route=configRoute();if(route.searchParams.get('section')==='flow')renderFlowPage(route.searchParams.get('room'));else showConfigTab(route.searchParams.get('tab')||'rooms',route.searchParams.get('room'));
+save.disabled=false;
+});
 document.querySelectorAll('.nav a[data-core-section]').forEach(link=>{if(link.dataset.coreSection==='management')return;link.onclick=event=>{if(!data)return;event.preventDefault();navigateCore(link.dataset.coreSection)}});
-window.addEventListener('popstate',()=>{if(!data)return;const route=new URL(location.href);if(route.searchParams.get('section')==='flow')renderFlowPage(route.searchParams.get('room'));else showConfigTab(route.searchParams.get('tab')||'rooms',route.searchParams.get('room'))});
+window.addEventListener('popstate',()=>{if(!data)return;const route=configRoute();if(route.searchParams.get('section')==='flow')renderFlowPage(route.searchParams.get('room'));else showConfigTab(route.searchParams.get('tab')||'rooms',route.searchParams.get('room'))});
 backAreas.onclick=()=>showConfigTab('rooms',area?.id,true);
 backDevices.onclick=()=>showConfigTab('devices',area?.id);
 save.onclick=async()=>{
+    if(!data || save.disabled)return;
     save.disabled=true;
     save.textContent='Speichert …';
     showToast('', 'Auswahl wird gespeichert','Bitte einen Moment warten.');
@@ -1545,4 +1646,10 @@ save.onclick=async()=>{
 </script></body></html>'''
 
 
+_COMPANION_HTML = render_page(HTML, "configurator", companion=True)
 HTML = render_page(HTML, "configurator")
+
+
+def companion_html() -> str:
+    """The paired Companion renderer has no browser session or admin links."""
+    return _COMPANION_HTML

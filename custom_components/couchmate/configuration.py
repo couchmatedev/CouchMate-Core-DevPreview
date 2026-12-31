@@ -37,6 +37,8 @@ from .const import (
     CONFIGURATION_STORAGE_KEY,
     CONFIGURATION_STORAGE_VERSION,
     DEFAULT_PROFILE_ID,
+    DOMAIN,
+    PAIRING_MANAGER,
 )
 
 DEFAULT_PROFILE_NAME = "Standard"
@@ -50,6 +52,7 @@ _MAX_PROFILE_NAME_LENGTH = 80
 _MAX_IDENTIFIER_LENGTH = 256
 _MAX_DASHBOARD_ORDER_ITEMS = 2048
 _MAX_DASHBOARD_ROOMS = 256
+_MANAGER_KEYS = ("room_managers", "configurator_managers")
 _HERO_GLOW_COLORS = frozenset(
     {"couchMate", "ice", "blue", "violet", "amber", "white"}
 )
@@ -128,8 +131,12 @@ def admin_managed(profile: Mapping[str, Any]) -> bool:
     return "ha_user_id" in profile or profile.get("allowed_camera_ids") is not None
 
 
+def _unrestricted(profile: Mapping[str, Any]) -> bool:
+    return profile.get("allowed_area_ids") is None and profile.get("allowed_camera_ids") is None
+
+
 def _can_delegate(profile: Mapping[str, Any]) -> bool:
-    return not admin_managed(profile) and profile.get("allowed_area_ids") is None
+    return "ha_user_id" not in profile and _unrestricted(profile)
 
 
 def _default_profile() -> dict[str, Any]:
@@ -525,13 +532,16 @@ def _validate_document(value: Any) -> dict[str, Any]:
                 "must reference an existing profile",
                 path=f"configuration.client_assignments.{client_id}",
             )
-    if "room_managers" in document:
-        managers = _dashboard_order(document["room_managers"], path="room_managers")
+    for key in _MANAGER_KEYS:
+        if key not in document:
+            continue
+        managers = _dashboard_order(document[key], path=key)
         # Assignments and grants share one Store transaction. Restricting the
         # default profile also revokes grants for implicitly assigned clients.
-        document["room_managers"] = [
+        eligible = _can_delegate if key == "room_managers" else _unrestricted
+        document[key] = [
             cid for cid in managers
-            if _can_delegate(profiles[assignments.get(cid, DEFAULT_PROFILE_ID)])
+            if eligible(profiles[assignments.get(cid, DEFAULT_PROFILE_ID)])
         ]
     return document
 
@@ -540,6 +550,7 @@ class ConfigurationManager:
     """Manage CouchMate Dev Preview's independently persisted shared configuration."""
 
     def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
         self._store = Store(
             hass, CONFIGURATION_STORAGE_VERSION, CONFIGURATION_STORAGE_KEY
         )
@@ -601,19 +612,50 @@ class ConfigurationManager:
         return (client_id in self._data.get("room_managers", ())
                 and _can_delegate(self._assigned_profile(client_id)))
 
+    def _configurator_eligible(self, client_id: str) -> bool:
+        pairing = self._hass.data.get(DOMAIN, {}).get(PAIRING_MANAGER)
+        return (pairing is not None
+                and pairing.client_has_capability(client_id, "configuration:write")
+                and _unrestricted(self._assigned_profile(client_id)))
+
+    def manages_configurator(self, client_id: str) -> bool:
+        """Check the device grant. Token validation also checks the active HA account."""
+        return (client_id in self._data.get("configurator_managers", ())
+                and self._configurator_eligible(client_id))
+
+    async def async_set_configurator_manager(
+        self, client_id: str, enabled: bool, expected_revision: int
+    ) -> None:
+        """Only HA administrators may delegate the global device selection."""
+        await self._async_set_manager(client_id, enabled, expected_revision, configurator=True)
+
     async def async_set_room_manager(
         self, client_id: str, enabled: bool, expected_revision: int
     ) -> None:
         """Only the HA admin view may grant or revoke delegation."""
+        await self._async_set_manager(client_id, enabled, expected_revision, configurator=False)
+
+    async def _async_set_manager(
+        self, client_id: str, enabled: bool, expected_revision: int, *, configurator: bool
+    ) -> None:
         await self.async_initialize()
         cid = _require_identifier(client_id, field="client_id")
+        key = "configurator_managers" if configurator else "room_managers"
         if not isinstance(enabled, bool):
-            raise ValidationError("must be a boolean", path="can_manage_room_access")
+            field = "can_manage_configurator" if configurator else "can_manage_room_access"
+            raise ValidationError("must be a boolean", path=field)
         async with self._lock:
             self._check_revision(_require_revision(expected_revision))
-            if enabled and not _can_delegate(self._assigned_profile(cid)):
+            if enabled and configurator:
+                if uid := self.client_user_id(cid):
+                    user = await self._hass.auth.async_get_user(uid)
+                    if user is None or not user.is_active or user.system_generated:
+                        raise ValidationError("requires an active account", path="client_id")
+                if not self._configurator_eligible(cid):
+                    raise ValidationError("requires an unrestricted Companion", path="client_id")
+            elif enabled and not _can_delegate(self._assigned_profile(cid)):
                 raise ValidationError("requires an unrestricted profile", path="client_id")
-            managers = set(self._data.get("room_managers", ()))
+            managers = set(self._data.get(key, ()))
             if (cid in managers) == enabled:
                 return
             if enabled:
@@ -621,7 +663,7 @@ class ConfigurationManager:
             else:
                 managers.discard(cid)
             candidate = deepcopy(self._data)
-            candidate["room_managers"] = sorted(managers)
+            candidate[key] = sorted(managers)
             await self._commit(candidate)
 
     def client_snapshot(self, client_id: str) -> dict[str, Any]:
@@ -1019,12 +1061,13 @@ class ConfigurationManager:
         normalized_client_id = _require_identifier(client_id, field="client_id")
         async with self._lock:
             if (normalized_client_id not in self._data["client_assignments"]
-                    and normalized_client_id not in self._data.get("room_managers", ())):
+                    and not any(normalized_client_id in self._data.get(key, ()) for key in _MANAGER_KEYS)):
                 return False
             candidate = deepcopy(self._data)
             candidate["client_assignments"].pop(normalized_client_id, None)
-            if normalized_client_id in candidate.get("room_managers", ()):
-                candidate["room_managers"].remove(normalized_client_id)
+            for key in _MANAGER_KEYS:
+                if normalized_client_id in candidate.get(key, ()):
+                    candidate[key].remove(normalized_client_id)
             await self._commit(candidate)
             return True
 
@@ -1182,6 +1225,14 @@ class ConfigurationManager:
     async def _commit(self, candidate: dict[str, Any]) -> None:
         candidate["schema_version"] = CONFIGURATION_SCHEMA_VERSION
         candidate["revision"] = self._data["revision"] + 1
+        # A device cannot carry its global grant across a profile switch,
+        # including a deleted profile falling back to the default profile.
+        if "configurator_managers" in candidate:
+            before, after = self._data["client_assignments"], candidate["client_assignments"]
+            candidate["configurator_managers"] = [
+                cid for cid in candidate["configurator_managers"]
+                if before.get(cid, DEFAULT_PROFILE_ID) == after.get(cid, DEFAULT_PROFILE_ID)
+            ]
         validated = _validate_document(candidate)
         await self._store.async_save(validated)
         self._data = validated

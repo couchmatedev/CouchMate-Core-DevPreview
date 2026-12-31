@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import logging
 import secrets
+from time import monotonic
 from typing import Any, Final
 
 from homeassistant.core import HomeAssistant
@@ -22,6 +23,7 @@ from .const import (
 )
 
 _CODE_ALPHABET: Final[str] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+_LAST_SEEN_SAVE_INTERVAL: Final[int] = 60
 _LOGGER = logging.getLogger(__name__)
 _ALLOWED_CLIENT_CAPABILITIES: Final[frozenset[str]] = frozenset(
     {"configuration:write", "backgrounds:write", "dashboard:write"}
@@ -76,6 +78,7 @@ class PairingManager:
         self._sessions: dict[str, PairingSession] = {}
         self._session_ids_by_code: dict[str, str] = {}
         self._clients: dict[str, dict[str, Any]] = {}
+        self._last_seen_save: float | None = None
         self._exchange_lock = asyncio.Lock()
         self._store = Store(
             hass,
@@ -89,6 +92,21 @@ class PairingManager:
 
     async def _async_save_clients(self) -> None:
         await self._store.async_save({"clients": self._clients})
+
+    async def _async_record_seen(self, client: dict[str, Any]) -> None:
+        """Publish activity immediately, but write the shared client store at most once a minute."""
+        client["last_seen"] = datetime.now(UTC).isoformat()
+        now = monotonic()
+        if self._last_seen_save is not None and now - self._last_seen_save < _LAST_SEEN_SAVE_INTERVAL:
+            return
+        # Reserve the interval before yielding so concurrent polls share one write.
+        self._last_seen_save = now
+        try:
+            await self._async_save_clients()
+        except (Exception, asyncio.CancelledError):
+            if self._last_seen_save == now:
+                self._last_seen_save = None
+            raise
 
     def create_session(
         self,
@@ -195,8 +213,7 @@ class PairingManager:
         token_hash = self._hash_token(token)
         for client_id, client in self._clients.items():
             if hmac.compare_digest(client.get("token_hash", ""), token_hash):
-                client["last_seen"] = datetime.now(UTC).isoformat()
-                await self._async_save_clients()
+                await self._async_record_seen(client)
                 configuration = self._hass.data.get(DOMAIN, {}).get(CONFIGURATION_MANAGER)
                 if configuration is None:
                     return None

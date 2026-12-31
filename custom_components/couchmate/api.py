@@ -1,6 +1,9 @@
 """REST API for CouchMate Core Dev Preview."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import logging
 import math
 import re
@@ -19,11 +22,12 @@ from homeassistant.components.camera import (
 )
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.image import async_get_image as async_get_image_entity
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_state_change_event
 
 from .const import CONFIGURATION_MANAGER, DIAGNOSTICS_MANAGER, DOMAIN, PAIRING_MANAGER
 from .diagnostics import DiagnosticsManager, SCREENSHOT_MAX_BYTES
@@ -51,6 +55,7 @@ from .storage import async_save_entities
 from .washdata import selected_washdata_rooms, washdata_entry_id, washdata_sensor_entity_ids
 
 _LOGGER = logging.getLogger(__name__)
+_LIVE_TIMEOUT_SECONDS = 12
 
 
 def _is_admin(request: web.Request) -> bool:
@@ -66,15 +71,9 @@ def _diagnostics(hass: HomeAssistant) -> DiagnosticsManager:
 
 
 def _profile_hero_configuration(
-    hass: HomeAssistant,
-    client_id: str,
+    profile: dict[str, Any],
 ) -> tuple[dict[str, list[str]], dict[str, dict[str, str]]]:
     """Return the normalized v1 Hero layout assigned to this client."""
-    configuration = hass.data.get(DOMAIN, {}).get(CONFIGURATION_MANAGER)
-    if configuration is None:
-        return {}, {}
-
-    profile = configuration.client_snapshot(client_id).get("profile", {})
     settings = profile.get("settings", {})
     companion = settings.get("companion", {}) if isinstance(settings, dict) else {}
     if not isinstance(companion, dict):
@@ -311,7 +310,7 @@ class CouchMateInfoView(HomeAssistantView):
         hass = request.app["hass"]
         return web.json_response({
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.19",
+            "version": "1.4.0-beta.21",
             "domain": DOMAIN,
             "filtered_entities_count": len(hass.data.get(DOMAIN, {}).get("entities", [])),
             "pairing": True,
@@ -469,10 +468,43 @@ class CouchMateClientInfoView(HomeAssistantView):
         return web.json_response({
             "client_id": client_id,
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.19",
+            "version": "1.4.0-beta.21",
             "status": "active",
             "entities_count": count,
         }, headers={"Cache-Control": "no-store"})
+
+
+def _live_revision(
+    hass: HomeAssistant, access: dict, profile: dict, entity_ids: list[str]
+) -> str:
+    """Fingerprint only this client's visible state, including attribute changes."""
+    states = []
+    for eid in sorted(entity_ids):
+        state = hass.states.get(eid)
+        states.append((eid, state.state, state.last_updated.isoformat()) if state else (eid, None, None))
+    payload = (access, profile.get("revision"), states)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+async def _async_wait_for_entities(hass: HomeAssistant, entity_ids: list[str]) -> None:
+    """Register synchronously after comparing revisions. Never forward raw events."""
+    wake = asyncio.Event()
+    waiters = hass.data[DOMAIN].setdefault("live_waiters", set())
+
+    @callback
+    def changed(_event):
+        wake.set()
+
+    unsubscribe = async_track_state_change_event(hass, entity_ids, changed) if entity_ids else None
+    waiters.add(wake)
+    try:
+        await asyncio.wait_for(wake.wait(), timeout=_LIVE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        waiters.discard(wake)
+        if unsubscribe is not None:
+            unsubscribe()
 
 
 class CouchMateClientEntitiesView(HomeAssistantView):
@@ -481,13 +513,40 @@ class CouchMateClientEntitiesView(HomeAssistantView):
     requires_auth = False
 
     async def get(self, request: web.Request) -> web.Response:
-        client_id = await _client_id_from_request(request)
-        if client_id is None:
-            return web.json_response({"error": "unauthorized"}, status=401)
         hass = request.app["hass"]
-        access = access_fields(hass, client_id)
-        areas = client_areas(hass, client_id)
-        scope = None if areas is None else allowed_entities(hass, areas, client_id)
+        runtime = hass.data.get(DOMAIN)
+        query = getattr(request, "query", {})
+        live = query.get("live") == "1"
+        since = query.get("since") if live else None
+        live_fields = {}
+        while True:
+            # Validate the bearer and its linked HA account again after a wait.
+            client_id = await _client_id_from_request(request)
+            if runtime is not hass.data.get(DOMAIN):
+                return web.json_response({"error": "access_changed"}, status=403)
+            if client_id is None:
+                return web.json_response({"error": "unauthorized"}, status=401)
+            if since is not None and not re.fullmatch(r"[a-f0-9]{64}", since):
+                return web.json_response({"error": "invalid_since"}, status=400)
+            access = access_fields(hass, client_id)
+            areas = client_areas(hass, client_id)
+            scope = None if areas is None else allowed_entities(hass, areas, client_id)
+            effective_selected = _effective_client_entity_ids(hass) if scope is None else list(scope)
+            manager = runtime.get(CONFIGURATION_MANAGER)
+            profile = manager.client_snapshot(client_id)["profile"] if manager is not None else {}
+            if not live:
+                break
+            revision = _live_revision(hass, access, profile, effective_selected)
+            if since != revision:
+                live_fields["live_revision"] = revision
+                break
+            # A matching cursor can wait only once. Even a timeout returns a
+            # fresh snapshot, with new grants and registry assignments applied.
+            await _async_wait_for_entities(hass, effective_selected)
+            if runtime is not hass.data.get(DOMAIN):
+                return web.json_response({"error": "access_changed"}, status=403)
+            since = None
+
         selected = list(hass.data.get(DOMAIN, {}).get("entities", []))
         explicit_entity_ids = list(hass.data.get(DOMAIN, {}).get("explicit_entities", []))
         full_device_ids = list(hass.data.get(DOMAIN, {}).get("devices", []))
@@ -535,10 +594,9 @@ class CouchMateClientEntitiesView(HomeAssistantView):
             if isinstance(area_cfg, dict)
             and isinstance(area_cfg.get("flow_entities"), list)
         }
-        profile_hero_order, hero_layouts = _profile_hero_configuration(hass, client_id)
+        profile_hero_order, hero_layouts = _profile_hero_configuration(profile)
         # A profile can override just one room. Even [] is an explicit choice.
         hero_entity_order.update(profile_hero_order)
-        effective_selected = _effective_client_entity_ids(hass) if scope is None else list(scope)
         room_climate_ids = _resolved_room_climate_ids(hass, effective_selected)
         if scope is not None:
             # Keep entity references out of *all* metadata maps, even when
@@ -754,7 +812,7 @@ class CouchMateClientEntitiesView(HomeAssistantView):
             if configured_weather_entity
             else [entity_id for entity_id in selected if entity_id.startswith("weather.")]
         )
-        if scope is not None:
+        if live or scope is not None:
             weather_entity_ids = []
         elif not weather_entity_ids:
             weather_entity_ids = [state.entity_id for state in hass.states.async_all("weather") if state.state not in ("unknown", "unavailable")]
@@ -801,6 +859,7 @@ class CouchMateClientEntitiesView(HomeAssistantView):
         return web.json_response(
             {
                 **access,
+                **live_fields,
                 "client_id": client_id,
                 "weather": weather,
                 "entities": entities,

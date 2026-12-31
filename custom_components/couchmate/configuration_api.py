@@ -316,12 +316,21 @@ def _client_response(request: web.Request, client_id: str) -> web.Response:
     # Legacy, free-form home settings can refer to unrelated rooms.
     home = (_public_home(effective["home"], allowed_area_ids) if scope is None else
             {"rooms": {}, "room_order": profile["dashboard_layout"]["room_order"]})
-    authorization_scope = json.dumps([
-        client_id, sorted(allowed_area_ids), fields, scope.entities if scope else {}
-    ], sort_keys=True)
     client = _pairing(hass).client_info(client_id)
     if client is None:
         return _error("unauthorized", 401)
+    # Neither administrative grant is a capability a client can negotiate.
+    capabilities = [
+        cap for cap in client.get("capabilities", ())
+        if cap not in ("room-access:manage", "configurator:manage")
+    ]
+    if manager.manages_rooms(client_id):
+        capabilities.append("room-access:manage")
+    if manager.manages_configurator(client_id):
+        capabilities.append("configurator:manage")
+    authorization_scope = json.dumps([
+        client_id, sorted(allowed_area_ids), fields, scope.entities if scope else {}, capabilities
+    ], sort_keys=True)
     client_device_name = str(client.get("device_name", "Apple TV"))
     etag_value = hashlib.sha256(
         (
@@ -345,10 +354,7 @@ def _client_response(request: web.Request, client_id: str) -> web.Response:
             "created_at": client.get("created_at"),
             "last_seen": client.get("last_seen"),
             "assigned_profile_id": effective["assignment"]["profile_id"],
-            "capabilities": [
-                *client.get("capabilities", []),
-                *(["room-access:manage"] if manager.manages_rooms(client_id) else []),
-            ],
+            "capabilities": capabilities,
         },
         "home": home,
         "backgrounds": _public_client_backgrounds(hass, allowed_area_ids),
@@ -934,10 +940,18 @@ async def _admin_snapshot(hass) -> dict[str, Any]:
                 ),
             })
     clients = []
+    active_users = {u["id"] for u in users if u["active"]}
     for client in _pairing(hass).list_clients():
         item = deepcopy(client)
         item["profile_id"] = assignments.get(client["client_id"], "default")
         item["can_manage_room_access"] = manager.manages_rooms(client["client_id"])
+        granted = manager.manages_configurator(client["client_id"])
+        uid = manager.client_user_id(client["client_id"])
+        suspended = granted and uid is not None and uid not in active_users
+        item["can_manage_configurator"] = granted and not suspended
+        if suspended:
+            # Keep the revoke control available even if HA cannot list this account.
+            item["configurator_suspended"] = True
         clients.append(item)
     return {
         "schema_version": document["schema_version"],
@@ -1217,7 +1231,12 @@ class V2AdminClientView(HomeAssistantView):
             return denied
         try:
             body = await _json_body(request)
-            if "can_manage_room_access" in body:
+            if "can_manage_room_access" in body or "can_manage_configurator" in body:
+                field = "can_manage_configurator" if "can_manage_configurator" in body else "can_manage_room_access"
+                if set(body) != {field, "expected_revision"}:
+                    return _error("invalid_grant_update", 400)
+                if field == "can_manage_configurator" and not getattr(request.get("hass_user"), "is_active", False):
+                    return _error("admin_required", 403)
                 hass = request.app["hass"]
                 client = _pairing(hass).client_info(client_id)
                 if client is None:
@@ -1225,9 +1244,9 @@ class V2AdminClientView(HomeAssistantView):
                 if "configuration:write" not in client.get("capabilities", ()):
                     return _error("companion_required", 403)
                 manager = _configuration(hass)
-                await manager.async_set_room_manager(
-                    client_id, body["can_manage_room_access"], _expected_revision(manager, body)
-                )
+                update = (manager.async_set_configurator_manager if field == "can_manage_configurator"
+                          else manager.async_set_room_manager)
+                await update(client_id, body[field], _expected_revision(manager, body))
                 return _no_store(web.json_response({"success": True}))
             client = await _pairing(request.app["hass"]).async_rename_client(
                 client_id,

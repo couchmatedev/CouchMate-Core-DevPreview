@@ -344,7 +344,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # when the domain is gone, so they degrade cleanly until HA
         # restarts.
         await hass.config_entries.async_unload_platforms(entry, [Platform.SENSOR])
-        hass.data.pop(DOMAIN, None)
+        runtime = hass.data.pop(DOMAIN, None)
+        if runtime is not None:
+            # Wake pending entity requests so they drop their HA listeners
+            # immediately, even when no further entity changes are expected.
+            for wake in runtime.get("live_waiters", ()):
+                wake.set()
 
         _LOGGER.info("CouchMate Core Dev Preview unloaded successfully")
         return True
