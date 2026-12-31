@@ -557,6 +557,9 @@ class ConfigurationManager:
         self._lock = asyncio.Lock()
         self._data = _default_document()
         self._initialized = False
+        # Approvals are short-lived and never survive a Core reload. A profile
+        # slug and its own revision can both be reused after deletion.
+        self._pairing_revisions: dict[str, int] = {}
 
     async def async_initialize(self) -> None:
         """Load the stored document once.
@@ -580,6 +583,7 @@ class ConfigurationManager:
             await self._store.async_remove()
             self._data = _default_document()
             self._initialized = True
+            self._pairing_revisions.clear()
 
     def snapshot(self) -> dict[str, Any]:
         """Return the complete configuration as a defensive copy."""
@@ -622,6 +626,33 @@ class ConfigurationManager:
         """Check the device grant. Token validation also checks the active HA account."""
         return (client_id in self._data.get("configurator_managers", ())
                 and self._configurator_eligible(client_id))
+
+    def configurator_pairing_revision(self, profile_id: str) -> int | None:
+        """Bind an optional grant to the unrestricted profile approved in Core."""
+        profile = self._data["profiles"].get(profile_id)
+        if not self._initialized or profile is None or not _unrestricted(profile):
+            return None
+        return self._pairing_revisions.setdefault(profile_id, self._data["revision"])
+
+    async def async_pair_configurator(
+        self, client_id: str, profile_id: str, approved_revision: int
+    ) -> bool:
+        """Commit both choices together, before issuing the new device's token."""
+        async with self._lock:
+            if (self.configurator_pairing_revision(profile_id) != approved_revision
+                    or client_id in self._data["client_assignments"]
+                    or any(client_id in self._data.get(key, ()) for key in _MANAGER_KEYS)):
+                return False
+            uid = self._data["profiles"][profile_id].get("ha_user_id")
+            if uid:
+                user = await self._hass.auth.async_get_user(uid)
+                if user is None or not user.is_active or user.system_generated:
+                    return False
+            candidate = deepcopy(self._data)
+            candidate["client_assignments"][client_id] = profile_id
+            candidate.setdefault("configurator_managers", []).append(client_id)
+            await self._commit(candidate)
+            return True
 
     async def async_set_configurator_manager(
         self, client_id: str, enabled: bool, expected_revision: int
@@ -1229,12 +1260,20 @@ class ConfigurationManager:
         # including a deleted profile falling back to the default profile.
         if "configurator_managers" in candidate:
             before, after = self._data["client_assignments"], candidate["client_assignments"]
+            existing = set(self._data.get("configurator_managers", ()))
             candidate["configurator_managers"] = [
                 cid for cid in candidate["configurator_managers"]
-                if before.get(cid, DEFAULT_PROFILE_ID) == after.get(cid, DEFAULT_PROFILE_ID)
+                if cid not in existing or before.get(cid, DEFAULT_PROFILE_ID) == after.get(cid, DEFAULT_PROFILE_ID)
             ]
         validated = _validate_document(candidate)
         await self._store.async_save(validated)
+        # Preserve pending approvals across unrelated saves, but never let an
+        # approval follow a deleted profile, a new owner or a restriction.
+        for pid in tuple(self._pairing_revisions):
+            profile = validated["profiles"].get(pid)
+            if (not profile or not _unrestricted(profile)
+                    or profile.get("ha_user_id") != self._data["profiles"][pid].get("ha_user_id")):
+                del self._pairing_revisions[pid]
         self._data = validated
 
 

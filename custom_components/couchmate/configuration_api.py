@@ -26,7 +26,7 @@ from .backgrounds import (
     VARIANT_THUMBNAIL,
 )
 from .configuration import ConfigurationManager, ConflictError, NotFoundError, ValidationError, admin_managed
-from .const import BACKGROUND_MANAGER, CONFIGURATION_MANAGER, DOMAIN, PAIRING_MANAGER
+from .const import BACKGROUND_MANAGER, CONFIGURATION_MANAGER, DEFAULT_PROFILE_ID, DOMAIN, PAIRING_MANAGER
 from .pairing import PairingManager, PairingSession, PairingStatus
 from .room_access import access_fields, client_areas
 from .room_layout import RoomLayout
@@ -1006,13 +1006,42 @@ class V2AdminPairingApproveView(HomeAssistantView):
             return _no_store(error)
         if session is None:
             return _no_store(_error("pairing_not_found", 404))
+        hass = request.app["hass"]
+        grant = request.query.get("can_manage_configurator", "0")
+        if grant not in ("0", "1"):
+            return _no_store(_error("invalid_configurator_grant", 400))
         profile_id = request.query.get("profile_id")
+        pairing = _pairing(hass)
+        configuration = _configuration(hass)
+        approved_revision = None
+        if grant == "1":
+            if not getattr(request.get("hass_user"), "is_active", False):
+                return _no_store(_error("admin_required", 403))
+            if "configuration:write" not in session.capabilities:
+                return _no_store(_error("companion_required", 403))
+            if profile_id is None:
+                profile_id = DEFAULT_PROFILE_ID
+            approved_revision = configuration.configurator_pairing_revision(profile_id)
         if profile_id is not None:
             try:
-                await _check_profile_account(request.app["hass"], profile_id)
+                await _check_profile_account(hass, profile_id)
             except Exception as err:  # noqa: BLE001
-                return _operation_error(err)
-        approved = _pairing(request.app["hass"]).approve(session.code, profile_id=profile_id)
+                return _no_store(_operation_error(err))
+        # A concurrent approval or rejection may have completed during the HA lookup.
+        runtime = hass.data.get(DOMAIN, {})
+        if (runtime.get(PAIRING_MANAGER) is not pairing
+                or runtime.get(CONFIGURATION_MANAGER) is not configuration
+                or pairing.get_by_session_id(session_id) is not session
+                or session.refresh_status() != PairingStatus.WAITING):
+            return _no_store(_error("pairing_not_pending", 409))
+        if grant == "1":
+            if approved_revision is None:
+                return _no_store(_error("unrestricted_profile_required", 403))
+            if approved_revision != configuration.configurator_pairing_revision(profile_id):
+                return _no_store(_error("profile_changed", 409))
+        approved = pairing.approve(
+            session.code, profile_id=profile_id, can_manage_configurator=grant == "1"
+        )
         if approved is None or approved.status != PairingStatus.APPROVED:
             return _no_store(_error("pairing_not_pending", 409))
         persistent_notification.async_dismiss(

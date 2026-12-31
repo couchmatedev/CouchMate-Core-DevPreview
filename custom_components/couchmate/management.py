@@ -36,8 +36,24 @@ HTML = r'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name
 .grant[role=switch]::after{content:"";flex:0 0 36px;height:21px;border-radius:20px;background:radial-gradient(circle at 10.5px 50%,#fff 7px,transparent 8px),#58656b}
 .grant[aria-checked=true]::after{background:radial-gradient(circle at 25.5px 50%,#0f1416 7px,transparent 8px),var(--accent)}
 .client-actions .paused{color:var(--warning);border-color:var(--warning)}
+.pairing-actions,.pairing-actions label{min-width:0}
 .pairing-actions label{grid-column:1/-1;flex-basis:100%;font-size:14px;color:var(--muted)}
-.pairing-actions select{margin-top:5px}
+.pairing-actions select{margin-top:5px;font-size:16px}
+.pair-configurator{display:flex;align-items:flex-start;gap:12px;padding:12px;border:1px solid var(--line);border-radius:14px;cursor:pointer;line-height:1.4;overflow-wrap:anywhere}
+.pair-configurator input{flex:0 0 22px;width:22px;height:22px;margin:0;accent-color:var(--accent)}
+.pair-configurator input:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.pair-configurator strong{display:block;color:#fff;font-size:16px;margin-bottom:4px}
+.pair-configurator:has(input:checked){border-color:var(--accent);background:#17312d}
+.pair-configurator:has(input:disabled){cursor:default}
+.pair-configurator input:disabled+span strong{color:var(--muted)}
+.pair-configurator input:enabled+span [data-pair-configurator-help]{color:var(--warning)}
+@media(min-width:901px){.pairing-card{grid-template-columns:minmax(0,1fr) minmax(280px,40%)}}
+@media(max-width:620px){
+ #pairingPanel{padding:10px}
+ .pairing-card{padding:14px;gap:18px;grid-template-columns:minmax(0,1fr)}
+ .pairing-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .pairing-actions .button{padding-inline:7px;min-height:44px}
+}
 .user-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr) 248px;gap:18px;align-items:center;padding:17px 0;overflow-wrap:anywhere}
 .user-row+.user-row{border-top:1px solid var(--line)}
 .user-row:first-child{padding-top:0}.user-row:last-child{padding-bottom:0}
@@ -143,18 +159,162 @@ function pairingPermissionBadges(item){const capabilities=normalizedCapabilities
 function pairingHasWriteAccess(item){return normalizedCapabilities(item).length>0}
 function pairingUpdatedLabel(){if(!navigator.onLine)return'Offline · Aktualisierung pausiert';if(!pairingLastUpdated)return'';return'Zuletzt geprüft: '+new Intl.DateTimeFormat('de-DE',{hour:'2-digit',minute:'2-digit'}).format(pairingLastUpdated)}
 function updatePairingMeta(){pairingMeta.textContent=pairingUpdatedLabel()}
-function updatePairingCountdowns(){if(document.hidden)return;document.querySelectorAll('[data-pairing-countdown]').forEach(element=>{const seconds=(Number(element.dataset.expiresAt)-Date.now())/1000;element.textContent=remainingText(seconds);const card=element.closest('[data-pairing-card]');if(seconds<=0&&card){card.querySelectorAll('button').forEach(button=>button.disabled=true)}})}
-function synchronizePairingCountdowns(){pairingRequests.forEach(item=>{const card=[...pairingPanel.querySelectorAll('[data-pairing-card]')].find(element=>element.dataset.pairingCard===item.session_id),countdown=card?.querySelector('[data-pairing-countdown]');if(countdown)countdown.dataset.expiresAt=String(pairingExpiry(item))});updatePairingCountdowns()}
+const pairingGrantNotice='Dieses Gerät darf die Geräteauswahl für alle Profile ändern und neue Kameras freigeben. Persönliche Einschränkungen bleiben bestehen.';
+function updatePairingCard(card,reset=false){
+ const select=card.querySelector('[data-pair-profile]');
+ const profile=state?.profiles.find(p=>p.id===select.value);
+ const valid=profile&&!lockedProfile(profile);
+ const countdown=card.querySelector('[data-pairing-countdown]');
+ const seconds=(Number(countdown.dataset.expiresAt)-Date.now())/1000;
+ countdown.textContent=remainingText(seconds);
+ const busy=card.hasAttribute('aria-busy')||!(seconds>0);
+ select.disabled=busy;
+ card.querySelector('[data-pairing-approve]').disabled=busy||!valid;
+ card.querySelector('[data-pairing-reject]').disabled=busy;
+ const box=card.querySelector('[data-pair-configurator]');
+ if(!box)return;
+ box.disabled=busy||!valid||restricted(profile);
+ // A browser-restored checkmark is not consent for a new request or profile.
+ if(reset||box.disabled||box.dataset.forProfile!==select.value){
+  box.checked=false;
+  delete box.dataset.forProfile;
+ }
+ const help=card.querySelector('[data-pair-configurator-help]');
+ const text=!valid?'Wähle ein aktives Profil aus.':restricted(profile)
+  ?'Nur mit einem Profil ohne Raum- oder Kamerabeschränkungen verfügbar.':pairingGrantNotice;
+ if(help.textContent!==text)help.textContent=text;
+}
+function updatePairingCountdowns(){
+ if(!document.hidden)pairingPanel.querySelectorAll('[data-pairing-card]').forEach(card=>updatePairingCard(card));
+}
+function synchronizePairingCountdowns(){
+ const expiries=new Map(pairingRequests.map(item=>[item.session_id,pairingExpiry(item)]));
+ pairingPanel.querySelectorAll('[data-pairing-card]').forEach(card=>{
+  card.querySelector('[data-pairing-countdown]').dataset.expiresAt=String(expiries.get(card.dataset.pairingCard));
+  updatePairingCard(card);
+ });
+}
 function pairingEmptyMarkup(icon,title,text){return`<div class="pairing-empty"><div><div class="pairing-empty-icon" aria-hidden="true">${icon}</div><strong>${esc(title)}</strong><span>${esc(text)}</span></div></div>`}
-function renderPairings(error=null){const count=pairingRequests.length;if(pairingCount.textContent!==String(count))pairingCount.textContent=String(count);pairingCount.classList.toggle('hidden',count===0);if(error){pairingPanel.innerHTML=pairingEmptyMarkup(error.status===401||error.status===403?'⌾':'! ',error.status===401||error.status===403?'Administratorzugriff erforderlich':'Kopplungsanfragen nicht erreichbar',error.message);pairingRendered=true;return}if(!count){pairingPanel.innerHTML=pairingEmptyMarkup('✓','Keine offenen Kopplungsanfragen','Starte die Verbindung auf dem Apple TV. Neue Anfragen erscheinen hier automatisch.');pairingRendered=true;return}pairingPanel.innerHTML=`<div class="pairing-list">${pairingRequests.map(item=>{const capabilities=normalizedCapabilities(item),hasWrite=capabilities.length>0,expiry=pairingExpiry(item);return`<article class="pairing-card" data-pairing-card="${esc(item.session_id)}"><div class="pairing-top"><div class="pairing-icon" aria-hidden="true">▣</div><div><h3>${esc(item.device_name||'Apple TV')}</h3><div class="pairing-code-row"><code class="pairing-code">${esc(item.code)}</code><span class="pairing-time">${esc(requestedAt(item.created_at))}</span><span class="pairing-time" data-pairing-countdown data-expires-at="${expiry}" aria-live="off">${remainingText((expiry-Date.now())/1000)}</span></div><div class="permissions">${pairingPermissionBadges(item)}</div>${hasWrite?'<div class="pairing-warning">Dieses Gerät fordert zusätzliche Änderungsrechte an.</div>':''}</div></div><div class="pairing-actions"><label>Profil ab der ersten Verbindung<select data-pair-profile="${esc(item.session_id)}">${state?profileOptions("default"):''}</select></label><button class="button" type="button" data-pairing-approve="${esc(item.session_id)}">Zulassen</button><button class="button danger" type="button" data-pairing-reject="${esc(item.session_id)}">Ablehnen</button></div></article>`}).join('')}</div>`;pairingPanel.querySelectorAll('[data-pairing-approve]').forEach(button=>button.onclick=()=>actOnPairing(button.dataset.pairingApprove,'approve'));pairingPanel.querySelectorAll('[data-pairing-reject]').forEach(button=>button.onclick=()=>actOnPairing(button.dataset.pairingReject,'reject'));pairingRendered=true;updatePairingCountdowns()}
+function createPairingCard(item){
+ const id=esc(item.session_id);
+ const card=document.createElement('article');
+ card.className='pairing-card';
+ card.dataset.pairingCard=item.session_id;
+ card.innerHTML=`<div class="pairing-top"><div class="pairing-icon" aria-hidden="true">▣</div><div>
+  <h3>${esc(item.device_name||'Apple TV')}</h3>
+  <div class="pairing-code-row"><code class="pairing-code">${esc(item.code)}</code>
+  <span class="pairing-time">${esc(requestedAt(item.created_at))}</span>
+  <span class="pairing-time" data-pairing-countdown aria-live="off"></span></div>
+  <div class="permissions">${pairingPermissionBadges(item)}</div>
+  ${pairingHasWriteAccess(item)?'<div class="pairing-warning">Dieses Gerät fordert zusätzliche Änderungsrechte an.</div>':''}
+ </div></div>
+ <div class="pairing-actions">
+  <label>Profil ab der ersten Verbindung<select data-pair-profile="${id}">${profileOptions('default')}</select></label>
+  ${normalizedCapabilities(item).includes('configuration:write')?`
+   <label class="pair-configurator">
+    <input type="checkbox" autocomplete="off" disabled data-pair-configurator="${id}" aria-label="Konfigurator freigeben" aria-describedby="pair-configurator-help-${id}">
+    <span><strong>Konfigurator freigeben</strong><span id="pair-configurator-help-${id}" data-pair-configurator-help role="status"></span></span>
+   </label>`:''}
+  <button class="button" type="button" data-pairing-approve="${id}">Zulassen</button>
+  <button class="button danger" type="button" data-pairing-reject="${id}">Ablehnen</button>
+ </div>`;
+ const select=card.querySelector('[data-pair-profile]');
+ select.value='default';
+ if(select.selectedOptions[0]?.disabled)select.selectedIndex=-1;
+ select.onchange=()=>updatePairingCard(card,true);
+ const box=card.querySelector('[data-pair-configurator]');
+ if(box)box.onchange=()=>{
+  if(box.checked&&!box.disabled)box.dataset.forProfile=select.value;
+  else delete box.dataset.forProfile;
+  updatePairingCard(card);
+ };
+ card.querySelector('[data-pairing-approve]').onclick=()=>actOnPairing(card,'approve');
+ card.querySelector('[data-pairing-reject]').onclick=()=>actOnPairing(card,'reject');
+ return card;
+}
+function renderPairings(error=null){
+ const count=pairingRequests.length;
+ if(pairingCount.textContent!==String(count))pairingCount.textContent=String(count);
+ pairingCount.classList.toggle('hidden',count===0);
+ pairingRendered=true;
+ if(error){
+  const denied=error.status===401||error.status===403;
+  pairingPanel.innerHTML=pairingEmptyMarkup(denied?'⌾':'! ',denied?'Administratorzugriff erforderlich':'Kopplungsanfragen nicht erreichbar',error.message);
+  return;
+ }
+ if(!count){
+  pairingPanel.innerHTML=pairingEmptyMarkup('✓','Keine offenen Kopplungsanfragen','Starte die Verbindung in der Companion-App oder auf dem Apple TV. Neue Anfragen erscheinen hier automatisch.');
+  return;
+ }
+ // Only unchanged, continuously pending requests keep their own controls.
+ let list=pairingPanel.querySelector('.pairing-list');
+ if(!list){
+  list=document.createElement('div');
+  list.className='pairing-list';
+  pairingPanel.replaceChildren(list);
+ }
+ const previous=new Map([...list.children].map(card=>[card.requestSignature,card]));
+ pairingRequests.forEach((item,index)=>{
+  const key=pairingSignature([item]);
+  const card=previous.get(key)||createPairingCard(item);
+  previous.delete(key);
+  card.requestSignature=key;
+  if(list.children[index]!==card)list.insertBefore(card,list.children[index]||null);
+ });
+ previous.forEach(card=>card.remove());
+ synchronizePairingCountdowns();
+}
 function schedulePairingRefresh(delay=null){clearTimeout(pairingTimer);pairingTimer=null;if(document.hidden||!navigator.onLine||pairingAuthDenied)return;pairingTimer=setTimeout(()=>loadPairingRequests(),delay??(pairingRequests.length?10000:30000))}
 async function loadPairingRequests({manual=false}={}){if(!state||pairingLoading)return;pairingLoading=true;clearTimeout(pairingTimer);pairingTimer=null;if(manual){refreshPairings.disabled=true;refreshPairings.textContent='Aktualisieren …'}try{const previous=pairingSignature(pairingRequests),payload=await api(pairingBase,{cache:'no-store'}),next=Array.isArray(payload.pairing_requests)?payload.pairing_requests.filter(item=>item&&item.status==='waiting'):[];pairingRequests=next;pairingLastUpdated=new Date();pairingAuthDenied=false;if(!pairingRendered||previous!==pairingSignature(next))renderPairings();else synchronizePairingCountdowns();updatePairingMeta()}catch(error){if(error.status===401||error.status===403){pairingRequests=[];pairingAuthDenied=true}if(!pairingRendered||pairingAuthDenied)renderPairings(error);updatePairingMeta();if(manual&&!pairingAuthDenied)notify('error','Aktualisierung fehlgeschlagen',error.message)}finally{pairingLoading=false;if(manual){refreshPairings.disabled=false;refreshPairings.textContent='Aktualisieren'}schedulePairingRefresh()}}
-async function actOnPairing(sessionID,action){const chosen=[...pairingPanel.querySelectorAll('[data-pair-profile]')].find(el=>el.dataset.pairProfile===sessionID)?.value;if(action==='approve'&&(!chosen||!state?.profiles.some(p=>p.id===chosen&&!lockedProfile(p)))){notify('error','Profil auswählen','Lade die Seite erneut.');return}const item=pairingRequests.find(request=>request.session_id===sessionID);if(!item)return;if(action==='approve'&&pairingHasWriteAccess(item)){const rights=normalizedCapabilities(item).map(value=>capabilityNames[value]||'Zusätzliches Recht').join(', ');if(!confirm(`„${item.device_name||'Apple TV'}“ zulassen? Zusätzlich angeforderte Rechte: ${rights}.`))return}clearTimeout(pairingTimer);pairingTimer=null;const card=[...pairingPanel.querySelectorAll('[data-pairing-card]')].find(element=>element.dataset.pairingCard===sessionID);if(card){card.setAttribute('aria-busy','true');card.querySelectorAll('button').forEach(button=>button.disabled=true)}try{await api(`${pairingBase}/${encodeURIComponent(sessionID)}/${action}`+(action==='approve'?'?profile_id='+encodeURIComponent(chosen):''),{method:'POST'});pairingRequests=pairingRequests.filter(request=>request.session_id!==sessionID);renderPairings();pairingLastUpdated=new Date();updatePairingMeta();schedulePairingRefresh();
-if(action==='approve'){
- try{await reload()}
- catch(error){notify('error','Gerät zugelassen','Die Geräteliste konnte nicht aktualisiert werden. Lade die Seite erneut.');return}
+async function actOnPairing(card,action){
+ const sessionID=card.dataset.pairingCard;
+ const item=pairingRequests.find(request=>request.session_id===sessionID);
+ if(!item||!pairingPanel.contains(card)||card.requestSignature!==pairingSignature([item]))return;
+ updatePairingCard(card);
+ if(card.querySelector(`[data-pairing-${action}]`).disabled)return;
+ const chosen=card.querySelector('[data-pair-profile]').value;
+ const box=card.querySelector('[data-pair-configurator]');
+ const approve=action==='approve';
+ const grant=approve&&box?.checked&&!box.disabled&&box.dataset.forProfile===chosen&&normalizedCapabilities(item).includes('configuration:write');
+ if(approve&&pairingHasWriteAccess(item)){
+  const rights=normalizedCapabilities(item).map(value=>capabilityNames[value]||'Zusätzliches Recht').join(', ');
+  const warning=grant?`\n\nKonfigurator freigeben? ${pairingGrantNotice}`:'';
+  if(!confirm(`„${item.device_name||'Apple TV'}“ zulassen? Zusätzlich angeforderte Rechte: ${rights}.${warning}`)){
+   updatePairingCard(card,true);
+   return;
+  }
+ }
+ clearTimeout(pairingTimer);
+ pairingTimer=null;
+ card.setAttribute('aria-busy','true');
+ updatePairingCard(card);
+ const query=approve?'?profile_id='+encodeURIComponent(chosen)+(grant?'&can_manage_configurator=1':''):'';
+ try{
+  await api(`${pairingBase}/${encodeURIComponent(sessionID)}/${action}${query}`,{method:'POST'});
+  pairingRequests=pairingRequests.filter(request=>request.session_id!==sessionID);
+  renderPairings();
+  pairingLastUpdated=new Date();
+  updatePairingMeta();
+  schedulePairingRefresh();
+  if(approve){
+   try{await reload()}
+   catch(error){notify('error','Gerät zugelassen','Die Geräteliste konnte nicht aktualisiert werden. Lade die Seite erneut.');return}
+  }
+  notify('ok',approve?'Gerät zugelassen':'Kopplung abgelehnt',item.device_name||'Apple TV');
+ }catch(error){
+  card.removeAttribute('aria-busy');
+  updatePairingCard(card,true);
+  if(error.status===404||error.status===409){
+   await loadPairingRequests();
+   notify('','Anfrage nicht mehr verfügbar','Die Liste wurde aktualisiert.');
+  }else{
+   schedulePairingRefresh();
+   const detail=error.code==='unrestricted_profile_required'
+    ?'Das Profil ist eingeschränkt. Lade die Seite neu und wähle ein Profil mit allen Räumen und Kameras.':error.message;
+   notify('error',approve?'Zulassen fehlgeschlagen':'Ablehnen fehlgeschlagen',detail);
+  }
+ }
 }
-notify('ok',action==='approve'?'Gerät zugelassen':'Kopplung abgelehnt',item.device_name||'Apple TV')}catch(error){if(error.status===404||error.status===409){await loadPairingRequests();notify('','Anfrage nicht mehr verfügbar','Die Liste wurde aktualisiert.')}else{if(card){card.removeAttribute('aria-busy');card.querySelectorAll('button').forEach(button=>button.disabled=false)}schedulePairingRefresh();notify('error',action==='approve'?'Zulassen fehlgeschlagen':'Ablehnen fehlgeschlagen',error.message)}}}
 function linkedUser(profile){
  return (state.users||[]).find(u=>u.id===profile.ha_user_id&&u.profile_id===profile.id);
 }
@@ -374,10 +534,11 @@ function editAccess(p,user=null){
 function render(){
 renderUsers();
 pairingPanel.querySelectorAll('[data-pair-profile]').forEach(select=>{
- const before=select.value||'default';
+ const before=select.value;
  select.innerHTML=profileOptions(before);
  select.value=before;
  if(select.selectedOptions[0]?.disabled)select.selectedIndex=-1;
+ updatePairingCard(select.closest('[data-pairing-card]'));
 });
 const regular=state.profiles.filter(p=>!p.ha_user_id);
 copyProfile.innerHTML='<option value="">Leeres Profil</option>'+regular.map(p=>`<option value="${esc(p.id)}">Kopie von ${esc(p.name)}</option>`).join('');

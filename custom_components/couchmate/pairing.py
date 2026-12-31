@@ -16,7 +16,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import (
-    CONFIGURATION_MANAGER, DOMAIN,
+    CONFIGURATION_MANAGER, DEFAULT_PROFILE_ID, DOMAIN, PAIRING_MANAGER,
     PAIRING_CLIENT_STORAGE_KEY,
     PAIRING_CLIENT_STORAGE_VERSION,
     PAIRING_SESSION_LIFETIME_SECONDS,
@@ -49,6 +49,12 @@ class PairingSession:
     exchange_token: str | None = None
     profile_id: str | None = None
     capabilities: tuple[str, ...] = ()
+    # Admin decision only. Never accept this as a requested client capability.
+    configurator_revision: int | None = None
+
+    @property
+    def can_manage_configurator(self) -> bool:
+        return self.configurator_revision is not None
 
     def refresh_status(self) -> PairingStatus:
         if self.status in (PairingStatus.WAITING, PairingStatus.APPROVED) and datetime.now(UTC) >= self.expires_at:
@@ -148,9 +154,23 @@ class PairingManager:
         session_id = self._session_ids_by_code.get(self.normalize_code(code))
         return self.get_by_session_id(session_id) if session_id else None
 
-    def approve(self, code: str, *, profile_id: str | None = None) -> PairingSession | None:
+    def approve(
+        self, code: str, *, profile_id: str | None = None, can_manage_configurator: bool = False
+    ) -> PairingSession | None:
         session = self.get_by_code(code)
         if session and session.refresh_status() == PairingStatus.WAITING:
+            if not isinstance(can_manage_configurator, bool):
+                return None
+            if can_manage_configurator:
+                if "configuration:write" not in session.capabilities:
+                    return None
+                configuration = self._hass.data[DOMAIN][CONFIGURATION_MANAGER]
+                if profile_id is None:
+                    profile_id = DEFAULT_PROFILE_ID
+                revision = configuration.configurator_pairing_revision(profile_id)
+                if revision is None:
+                    return None
+                session.configurator_revision = revision
             session.profile_id = profile_id
             session.status = PairingStatus.APPROVED
             session.exchange_token = secrets.token_urlsafe(32)
@@ -180,16 +200,24 @@ class PairingManager:
             # Install the chosen profile before the credential can be used.
             # A deleted/changed profile must never fall back to default.
             configuration = self._hass.data[DOMAIN][CONFIGURATION_MANAGER]
-            if session.profile_id is not None:
+            if session.configurator_revision is not None:
+                if (session.profile_id is None or "configuration:write" not in session.capabilities
+                        or self._hass.data[DOMAIN].get(PAIRING_MANAGER) is not self
+                        or not await configuration.async_pair_configurator(
+                            client_id, session.profile_id, session.configurator_revision
+                        )):
+                    session.status = PairingStatus.CANCELLED
+                    return None
+            elif session.profile_id is not None:
                 from .configuration import NotFoundError
                 try:
                     await configuration.async_assign_profile(client_id, session.profile_id)
                 except NotFoundError:
                     session.status = PairingStatus.CANCELLED
                     return None
-                if session.refresh_status() != PairingStatus.APPROVED:
-                    await configuration.async_remove_client_assignment(client_id)
-                    return None
+            if session.profile_id is not None and session.refresh_status() != PairingStatus.APPROVED:
+                await configuration.async_remove_client_assignment(client_id)
+                return None
             access_token = secrets.token_urlsafe(48)
             self._clients[client_id] = {
                 "device_name": session.device_name,
@@ -198,16 +226,49 @@ class PairingManager:
                 "last_seen": None,
                 "capabilities": list(session.capabilities),
             }
+            persisted = False
+            grant_valid = True
             try:
                 await self._async_save_clients()
-            except Exception:
+                persisted = True
+                if session.can_manage_configurator:
+                    # The HA account, assignment or admin decision could have
+                    # changed while either store was writing.
+                    grant_valid = (
+                        await self._async_account_active(configuration, client_id)
+                        and self._hass.data.get(DOMAIN, {}).get(PAIRING_MANAGER) is self
+                        and self._hass.data[DOMAIN].get(CONFIGURATION_MANAGER) is configuration
+                        and configuration.manages_configurator(client_id)
+                        and configuration.room_access(client_id)[0] == session.profile_id
+                    )
+            except (Exception, asyncio.CancelledError):
                 self._clients.pop(client_id, None)
                 if session.profile_id is not None:
                     await configuration.async_remove_client_assignment(client_id)
+                if persisted:
+                    await self._async_save_clients()
                 raise
+            if not grant_valid or session.refresh_status() != PairingStatus.APPROVED:
+                await self.async_revoke_client(client_id)
+                await configuration.async_remove_client_assignment(client_id)
+                if session.status == PairingStatus.APPROVED:
+                    session.status = PairingStatus.CANCELLED
+                return None
             session.status = PairingStatus.EXCHANGED
             session.exchange_token = None
             return {"client_id": client_id, "access_token": access_token}
+
+    async def _async_account_active(self, configuration, client_id: str) -> bool:
+        uid = configuration.client_user_id(client_id)
+        if uid is None:
+            return True
+        try:
+            user = await self._hass.auth.async_get_user(uid)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Cannot verify linked Home Assistant account")
+            return False
+        return (user is not None and user.is_active and not user.system_generated
+                and uid == configuration.client_user_id(client_id))
 
     async def async_validate_client_token(self, token: str) -> str | None:
         token_hash = self._hash_token(token)
@@ -215,20 +276,8 @@ class PairingManager:
             if hmac.compare_digest(client.get("token_hash", ""), token_hash):
                 await self._async_record_seen(client)
                 configuration = self._hass.data.get(DOMAIN, {}).get(CONFIGURATION_MANAGER)
-                if configuration is None:
+                if configuration is None or not await self._async_account_active(configuration, client_id):
                     return None
-                uid = configuration.client_user_id(client_id)
-                if uid is not None:
-                    # The pairing token belongs to this device. A linked HA
-                    # account must still exist and be active on every request.
-                    try:
-                        user = await self._hass.auth.async_get_user(uid)
-                    except Exception:  # noqa: BLE001
-                        _LOGGER.exception("Cannot verify linked Home Assistant account")
-                        return None
-                    if (user is None or not user.is_active or user.system_generated
-                            or uid != configuration.client_user_id(client_id)):
-                        return None
                 return client_id if self._clients.get(client_id) is client else None
         return None
 
