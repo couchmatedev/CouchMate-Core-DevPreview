@@ -12,6 +12,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
+from .room_access import client_cameras
 from .security_dashboard import configured_security_dashboard, valid_security_entity
 from .washdata import selected_washdata_rooms, washdata_entry_id, washdata_sensor_entity_ids
 
@@ -182,7 +183,29 @@ def _members(entry, state) -> set[str] | None:
     return members
 
 
-def allowed_entities(hass: HomeAssistant, areas: frozenset[str]) -> dict[str, str]:
+def selectable_cameras(hass: HomeAssistant) -> list[dict[str, str]]:
+    """List only globally selected image sources usable in a restricted room."""
+    areas = frozenset(ar.async_get(hass).areas)
+    selected = _room_entities(hass, areas, None)
+    cameras = []
+    for eid, area in selected.items():
+        if eid.startswith(("camera.", "image.")):
+            state = hass.states.get(eid)
+            name = getattr(state, "name", None) or state.attributes.get("friendly_name") or eid
+            cameras.append({"id": eid, "name": str(name), "area_id": area})
+    return sorted(cameras, key=lambda item: (item["name"].casefold(), item["id"]))
+
+
+def allowed_entities(
+    hass: HomeAssistant, areas: frozenset[str], client_id: str
+) -> dict[str, str]:
+    """Use the same image policy for every restricted read and write."""
+    return _room_entities(hass, areas, client_cameras(hass, client_id))
+
+
+def _room_entities(
+    hass: HomeAssistant, areas: frozenset[str], cameras: frozenset[str] | None
+) -> dict[str, str]:
     """Resolve current room grants for reads, commands and configuration.
 
     A profile narrows the normal Core selection; it cannot grant an unselected
@@ -218,6 +241,10 @@ def allowed_entities(hass: HomeAssistant, areas: frozenset[str]) -> dict[str, st
         if eid in seen or eid in excluded or eid.partition(".")[0] not in _ROOM_DOMAINS:
             continue
         seen.add(eid)
+        # Check referenced group members too. An allowed group must never
+        # expose an image source denied by the profile.
+        if cameras is not None and eid.startswith(("camera.", "image.")) and eid not in cameras:
+            continue
         entry = registry.async_get(eid)
         state = hass.states.get(eid)
         if entry is None or entry.disabled or state is None:

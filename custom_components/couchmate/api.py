@@ -311,7 +311,7 @@ class CouchMateInfoView(HomeAssistantView):
         hass = request.app["hass"]
         return web.json_response({
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.18",
+            "version": "1.4.0-beta.19",
             "domain": DOMAIN,
             "filtered_entities_count": len(hass.data.get(DOMAIN, {}).get("entities", [])),
             "pairing": True,
@@ -465,11 +465,11 @@ class CouchMateClientInfoView(HomeAssistantView):
         hass = request.app["hass"]
         areas = client_areas(hass, client_id)
         count = (len(hass.data.get(DOMAIN, {}).get("entities", [])) if areas is None
-                 else len(allowed_entities(hass, areas)))
+                 else len(allowed_entities(hass, areas, client_id)))
         return web.json_response({
             "client_id": client_id,
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.18",
+            "version": "1.4.0-beta.19",
             "status": "active",
             "entities_count": count,
         }, headers={"Cache-Control": "no-store"})
@@ -487,7 +487,7 @@ class CouchMateClientEntitiesView(HomeAssistantView):
         hass = request.app["hass"]
         access = access_fields(hass, client_id)
         areas = client_areas(hass, client_id)
-        scope = None if areas is None else allowed_entities(hass, areas)
+        scope = None if areas is None else allowed_entities(hass, areas, client_id)
         selected = list(hass.data.get(DOMAIN, {}).get("entities", []))
         explicit_entity_ids = list(hass.data.get(DOMAIN, {}).get("explicit_entities", []))
         full_device_ids = list(hass.data.get(DOMAIN, {}).get("devices", []))
@@ -846,7 +846,7 @@ class CouchMateClientEntitiesView(HomeAssistantView):
 def _client_entities(hass: HomeAssistant, client_id: str) -> set[str]:
     areas = client_areas(hass, client_id)
     if areas is not None:
-        return set(allowed_entities(hass, areas))
+        return set(allowed_entities(hass, areas, client_id))
     return set(_effective_client_entity_ids(hass))
 
 

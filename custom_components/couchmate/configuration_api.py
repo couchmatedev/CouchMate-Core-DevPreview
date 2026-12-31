@@ -25,7 +25,7 @@ from .backgrounds import (
     VARIANT_2160P,
     VARIANT_THUMBNAIL,
 )
-from .configuration import ConfigurationManager, ConflictError, NotFoundError, ValidationError
+from .configuration import ConfigurationManager, ConflictError, NotFoundError, ValidationError, admin_managed
 from .const import BACKGROUND_MANAGER, CONFIGURATION_MANAGER, DOMAIN, PAIRING_MANAGER
 from .pairing import PairingManager, PairingSession, PairingStatus
 from .room_access import access_fields, client_areas
@@ -753,17 +753,49 @@ def _checked_areas(hass, body: dict) -> list[str] | None:
     return areas
 
 
+def _checked_cameras(hass, body: dict, areas: list[str] | None) -> list[str] | None:
+    """A grant can only narrow the existing selection, including room membership."""
+    from .room_entities import selectable_cameras
+
+    ids = body["allowed_camera_ids"]
+    if ids is None:
+        return None
+    available = {c["id"] for c in selectable_cameras(hass)
+                 if areas is None or c["area_id"] in areas}
+    if not isinstance(ids, list) or not all(isinstance(eid, str) and eid in available for eid in ids):
+        raise ValidationError(
+            "Wähle nur verfügbare Kameras aus freigegebenen Räumen.", path="allowed_camera_ids"
+        )
+    return ids
+
+
+async def _check_profile_account(hass, profile_id: str) -> None:
+    """Do not newly assign missing or disabled HA users."""
+    if not isinstance(profile_id, str):
+        raise ValidationError("must be a string", path="profile_id")
+    profile = _configuration(hass).snapshot()["profiles"].get(profile_id)
+    if profile is None:
+        raise NotFoundError("profile", profile_id)
+    if uid := profile.get("ha_user_id"):
+        user = await hass.auth.async_get_user(uid)
+        if user is None or not user.is_active or user.system_generated:
+            raise ValidationError("Dieses Nutzerkonto ist nicht aktiv.", path="profile_id")
+
+
 def _management_response(hass, client_id: str) -> web.Response:
     """Expose just enough for the native editor. No settings, keys or images."""
     manager = _configuration(hass)
     if not manager.manages_rooms(client_id) or not _pairing(hass).client_info(client_id):
         return _no_store(web.json_response({"access_revoked": True}))
     document = manager.snapshot()
+    # Older companion apps cannot display or edit HA bindings and camera
+    # permissions. Do not let them silently undo either by reassigning a TV.
+    protected = {pid for pid, p in document["profiles"].items() if admin_managed(p)}
     return _no_store(web.json_response({
         "revision": document["revision"],
         "profiles": [
             {"id": p["id"], "name": p["name"], "allowed_area_ids": p.get("allowed_area_ids")}
-            for p in manager.list_profiles()
+            for p in manager.list_profiles() if p["id"] not in protected
         ],
         "areas": [
             {"id": a.id, "name": a.name}
@@ -774,6 +806,7 @@ def _management_response(hass, client_id: str) -> web.Response:
              "profile_id": document["client_assignments"].get(c["client_id"], "default"),
              "can_manage_room_access": manager.manages_rooms(c["client_id"])}
             for c in _pairing(hass).list_clients()
+            if document["client_assignments"].get(c["client_id"], "default") not in protected
         ],
     }))
 
@@ -808,6 +841,15 @@ class V2ClientRoomAccessView(HomeAssistantView):
                 return _error("room_manager_required", 403)
             revision = _expected_revision(manager, body)
             fields = set(body) - {"expected_revision"}
+            document = manager.snapshot()
+            if "profile_id" in fields:
+                pid = body["profile_id"]
+                if not isinstance(pid, str) or pid.strip() != pid:
+                    return _error("invalid_room_access_update", 400)
+                if pid not in document["profiles"]:
+                    return _error("not_found", 404)
+                if admin_managed(document["profiles"][pid]):
+                    return _error("admin_required", 403)
             if fields == {"profile_id", "allowed_area_ids"}:
                 await manager.async_update_profile(
                     body["profile_id"], allowed_area_ids=_checked_areas(hass, body),
@@ -822,6 +864,9 @@ class V2ClientRoomAccessView(HomeAssistantView):
                 target = body["client_id"]
                 if not isinstance(target, str) or not _pairing(hass).client_info(target):
                     return _error("not_found", 404)
+                current = document["client_assignments"].get(target, "default")
+                if admin_managed(document["profiles"][current]):
+                    return _error("admin_required", 403)
                 await manager.async_assign_profile(target, body["profile_id"], revision)
             else:
                 return _error("invalid_room_access_update", 400)
@@ -830,10 +875,34 @@ class V2ClientRoomAccessView(HomeAssistantView):
             return _operation_error(err)
 
 
-def _admin_snapshot(hass) -> dict[str, Any]:
+async def _admin_snapshot(hass) -> dict[str, Any]:
+    from .room_entities import selectable_cameras
+
+    try:
+        accounts = await hass.auth.async_get_users()
+        users_available = True
+    except Exception:  # noqa: BLE001
+        # A failed directory lookup must not hide the rest of the admin UI.
+        _LOGGER.exception("Cannot list Home Assistant users for CouchMate")
+        accounts = []
+        users_available = False
     manager = _configuration(hass)
     background_manager = _backgrounds(hass)
     document = manager.snapshot()
+    linked = {p["ha_user_id"]: pid for pid, p in document["profiles"].items() if "ha_user_id" in p}
+    users = []
+    for user in accounts:
+        if user.system_generated:
+            continue
+        users.append({
+            "id": user.id, "name": user.name or "Ohne Namen",
+            "active": user.is_active, "profile_id": linked.pop(user.id, None),
+        })
+    for uid, pid in linked.items():
+        users.append({
+            "id": uid, "name": "Gelöschter Nutzer" if users_available else "Konto nicht verfügbar",
+            "active": False, "profile_id": pid,
+        })
     assignments = document.get("client_assignments", {})
     areas = []
     area_registry = ar.async_get(hass)
@@ -878,6 +947,9 @@ def _admin_snapshot(hass) -> dict[str, Any]:
         ),
         "home": _public_home(document["home"], None),
         "profiles": manager.list_profiles(),
+        "users": sorted(users, key=lambda u: (not u["active"], u["name"].casefold(), u["id"])),
+        "users_available": users_available,
+        "cameras": selectable_cameras(hass),
         "clients": sorted(clients, key=lambda item: str(item.get("device_name", "")).casefold()),
         "areas": areas,
     }
@@ -921,8 +993,11 @@ class V2AdminPairingApproveView(HomeAssistantView):
         if session is None:
             return _no_store(_error("pairing_not_found", 404))
         profile_id = request.query.get("profile_id")
-        if profile_id is not None and profile_id not in _configuration(request.app["hass"]).snapshot()["profiles"]:
-            return _error("not_found", 404)
+        if profile_id is not None:
+            try:
+                await _check_profile_account(request.app["hass"], profile_id)
+            except Exception as err:  # noqa: BLE001
+                return _operation_error(err)
         approved = _pairing(request.app["hass"]).approve(session.code, profile_id=profile_id)
         if approved is None or approved.status != PairingStatus.APPROVED:
             return _no_store(_error("pairing_not_pending", 409))
@@ -978,7 +1053,7 @@ class V2AdminConfigurationView(HomeAssistantView):
         denied = _require_admin(request)
         if denied is not None:
             return denied
-        return _no_store(web.json_response(_admin_snapshot(request.app["hass"])))
+        return _no_store(web.json_response(await _admin_snapshot(request.app["hass"])))
 
     async def put(self, request):
         denied = _require_admin(request)
@@ -989,9 +1064,45 @@ class V2AdminConfigurationView(HomeAssistantView):
             await _configuration(request.app["hass"]).async_set_home(
                 body.get("home"), body.get("expected_revision")
             )
-            return _no_store(web.json_response(_admin_snapshot(request.app["hass"])))
+            return _no_store(web.json_response(await _admin_snapshot(request.app["hass"])))
         except Exception as err:  # noqa: BLE001
             return _operation_error(err)
+
+
+class V2AdminUserAccessView(HomeAssistantView):
+    """Bind HA users to CouchMate device profiles, without changing HA permissions."""
+
+    url = "/api/couchmate/v2/admin/user-access/{user_id}"
+    name = "api:couchmate:v2:admin:user_access"
+    requires_auth = True
+
+    async def put(self, request, user_id: str):
+        denied = _require_admin(request)
+        if denied is not None:
+            return _no_store(denied)
+        try:
+            body = await _json_body(request)
+            if set(body) != {"expected_revision", "allowed_area_ids", "allowed_camera_ids", "assign_client_ids"}:
+                return _no_store(_error("invalid_user_access_update", 400))
+            hass = request.app["hass"]
+            user = await hass.auth.async_get_user(user_id)
+            if user is None or user.system_generated or not user.is_active:
+                return _no_store(_error("user_unavailable", 404, "Dieses Nutzerkonto ist nicht verfügbar."))
+            manager = _configuration(hass)
+            revision = _expected_revision(manager, body)
+            clients = body["assign_client_ids"]
+            if not isinstance(clients, list) or not all(
+                isinstance(cid, str) and _pairing(hass).client_info(cid) for cid in clients
+            ):
+                return _no_store(_error("invalid_clients", 400, "Prüfe die ausgewählten Geräte."))
+            areas = _checked_areas(hass, body)
+            pid = await manager.async_set_user_access(
+                user.id, allowed_area_ids=areas, allowed_camera_ids=_checked_cameras(hass, body, areas),
+                assign_client_ids=clients, expected_revision=revision,
+            )
+            return _no_store(web.json_response({"profile_id": pid}))
+        except Exception as err:  # noqa: BLE001
+            return _no_store(_operation_error(err))
 
 
 class V2AdminProfilesView(HomeAssistantView):
@@ -1011,6 +1122,13 @@ class V2AdminProfilesView(HomeAssistantView):
             if "allowed_area_ids" in body:
                 _expected_revision(manager, body)
                 kwargs["allowed_area_ids"] = _checked_areas(hass, body)
+            if "allowed_camera_ids" in body:
+                _expected_revision(manager, body)
+                source_id = body.get("copy_from_profile_id")
+                source = (manager.snapshot()["profiles"].get(source_id.strip(), {})
+                          if isinstance(source_id, str) else {})
+                areas = kwargs.get("allowed_area_ids", source.get("allowed_area_ids"))
+                kwargs["allowed_camera_ids"] = _checked_cameras(hass, body, areas)
             profile = await manager.async_create_profile(
                 body.get("name"), body.get("copy_from_profile_id"), body.get("expected_revision"), **kwargs
             )
@@ -1032,16 +1150,19 @@ class V2AdminProfileView(HomeAssistantView):
             body = await _json_body(request)
             hass = request.app["hass"]
             manager = _configuration(hass)
-            if "allowed_area_ids" in body:
-                profile = await manager.async_update_profile(
-                    profile_id, name=body.get("name"), settings=body.get("settings"),
-                    allowed_area_ids=_checked_areas(hass, body), expected_revision=_expected_revision(manager, body),
-                )
-            else:
-                profile = await manager.async_update_profile(
-                    profile_id, name=body.get("name"), settings=body.get("settings"),
-                    expected_revision=body.get("expected_revision"),
-                )
+            kwargs = {}
+            if "allowed_area_ids" in body or "allowed_camera_ids" in body:
+                _expected_revision(manager, body)
+                if "allowed_area_ids" in body:
+                    kwargs["allowed_area_ids"] = _checked_areas(hass, body)
+                if "allowed_camera_ids" in body:
+                    current = manager.snapshot()["profiles"].get(profile_id, {})
+                    areas = kwargs.get("allowed_area_ids", current.get("allowed_area_ids"))
+                    kwargs["allowed_camera_ids"] = _checked_cameras(hass, body, areas)
+            profile = await manager.async_update_profile(
+                profile_id, name=body.get("name"), settings=body.get("settings"),
+                expected_revision=body.get("expected_revision"), **kwargs,
+            )
             return web.json_response({"profile": profile})
         except Exception as err:  # noqa: BLE001
             return _operation_error(err)
@@ -1074,6 +1195,7 @@ class V2AdminClientProfileView(HomeAssistantView):
             return _error("not_found", 404)
         try:
             body = await _json_body(request)
+            await _check_profile_account(hass, body.get("profile_id"))
             await _configuration(hass).async_assign_profile(
                 client_id, body.get("profile_id"), body.get("expected_revision")
             )
@@ -1231,6 +1353,7 @@ async def async_setup_configuration_api(hass) -> None:
         V2AdminPairingApproveView(),
         V2AdminPairingRejectView(),
         V2AdminConfigurationView(),
+        V2AdminUserAccessView(),
         V2AdminProfilesView(),
         V2AdminProfileView(),
         V2AdminClientView(),

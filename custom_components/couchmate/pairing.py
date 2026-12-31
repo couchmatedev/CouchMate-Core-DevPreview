@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 import hashlib
 import hmac
+import logging
 import secrets
 from typing import Any, Final
 
@@ -21,6 +22,7 @@ from .const import (
 )
 
 _CODE_ALPHABET: Final[str] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+_LOGGER = logging.getLogger(__name__)
 _ALLOWED_CLIENT_CAPABILITIES: Final[frozenset[str]] = frozenset(
     {"configuration:write", "backgrounds:write", "dashboard:write"}
 )
@@ -195,6 +197,21 @@ class PairingManager:
             if hmac.compare_digest(client.get("token_hash", ""), token_hash):
                 client["last_seen"] = datetime.now(UTC).isoformat()
                 await self._async_save_clients()
+                configuration = self._hass.data.get(DOMAIN, {}).get(CONFIGURATION_MANAGER)
+                if configuration is None:
+                    return None
+                uid = configuration.client_user_id(client_id)
+                if uid is not None:
+                    # The pairing token belongs to this device. A linked HA
+                    # account must still exist and be active on every request.
+                    try:
+                        user = await self._hass.auth.async_get_user(uid)
+                    except Exception:  # noqa: BLE001
+                        _LOGGER.exception("Cannot verify linked Home Assistant account")
+                        return None
+                    if (user is None or not user.is_active or user.system_generated
+                            or uid != configuration.client_user_id(client_id)):
+                        return None
                 return client_id if self._clients.get(client_id) is client else None
         return None
 

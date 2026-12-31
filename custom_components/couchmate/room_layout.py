@@ -84,7 +84,7 @@ class RoomLayout:
         if areas is None:
             return None
         from .room_entities import allowed_entities
-        entities = allowed_entities(hass, areas) if areas else {}
+        entities = allowed_entities(hass, areas, client_id) if areas else {}
         # The designer also stores a synthetic card ID for a WashData appliance.
         for eid, area in list(entities.items()):
             entry = er.async_get(hass).async_get(eid)

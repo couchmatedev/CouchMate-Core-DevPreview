@@ -1,7 +1,28 @@
 """Shared visual shell for the local Core administration pages."""
 from __future__ import annotations
 
+from base64 import b64encode
 from html import escape
+from pathlib import Path
+
+
+def _brand_markup() -> str:
+    """Embed the local dark logo once, without an extra HA route or auth token."""
+    try:
+        logo = Path(__file__).with_name("brand").joinpath("dark_logo.png").read_bytes()
+    except OSError:
+        # An incomplete manual install must not prevent Core from starting.
+        return '<div class="eyebrow">CouchMate Core Dev Preview</div>'
+    return (
+        '<img class="core-logo" alt="CouchMate" width="108" height="108" '
+        f'src="data:image/png;base64,{b64encode(logo).decode("ascii")}">'
+        '<div class="eyebrow">Core Dev Preview</div>'
+    )
+
+
+# HA loads the integration module in its import executor. All pages are
+# assembled here at import time, so async view handlers never read a file.
+_BRAND = _brand_markup()
 
 
 PAGE_STYLES = """
@@ -39,7 +60,14 @@ body {
   padding: 0 0 24px;
   background: linear-gradient(var(--bg) 88%,transparent);
 }
-.page-heading { min-width: 0; }
+.page-heading {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  min-width: 0;
+  align-items: center;
+}
+.page-heading > :not(.core-logo) { grid-column: 2; }
+.core-logo { grid-column: 1; grid-row: 1 / 4; margin-right: 18px; }
 .eyebrow {
   color: var(--accent);
   font-weight: 750;
@@ -87,16 +115,24 @@ h3 { font-size: 19px; margin: 0; }
   outline: 3px solid var(--accent);
   outline-offset: 3px;
 }
-@media (max-width: 1100px) {
+@media (max-width: 1200px) {
   .top { flex-direction: column; gap: 22px; }
   .top-actions { width: 100%; flex-direction: row; align-items: center; justify-content: space-between; }
 }
-@media (max-width: 760px) {
+@media (max-width: 840px) {
   .wrap { padding: 26px 18px 70px; }
+  .core-logo { grid-row: 1 / 3; width: 76px; height: 76px; margin-right: 12px; }
+  .page-heading > .sub { grid-column: 1 / -1; margin-top: 10px; }
+  h1 { font-size: clamp(26px, 8vw, 32px); margin-bottom: 0; text-wrap: balance; }
+}
+@media (max-width: 760px) {
   .top { position: static; }
   .top-actions { flex-direction: column; align-items: stretch; gap: 12px; }
-  .nav a { flex: 1; padding: 11px 8px; white-space: normal; }
-  h1 { font-size: 32px; }
+  .nav a { flex: 1; min-width: 0; padding: 11px 6px; white-space: normal; overflow-wrap: anywhere; }
+}
+@media (max-width: 390px) {
+  .nav { gap: 4px; padding: 4px; }
+  .nav a { font-size: 14px; padding-inline: 3px; }
 }
 """
 
@@ -127,7 +163,7 @@ def render_page(document: str, section: str) -> str:
     )
     header = (
         '<header class="top"><div class="page-heading">'
-        '<div class="eyebrow">CouchMate Core Dev Preview</div>'
+        f'{_BRAND}'
         f'<h1 id="pageTitle">{escape(title)}</h1><div id="pageDescription" class="sub">{escape(description)}</div>'
         '</div><div class="top-actions"><nav class="nav" aria-label="Core-Bereiche">'
         f'{links}</nav>{action}</div></header>'

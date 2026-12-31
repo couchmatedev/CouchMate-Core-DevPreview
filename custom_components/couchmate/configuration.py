@@ -8,7 +8,7 @@ The manager owns the following data:
 
 * shared home settings,
 * private background metadata in a reserved top-level namespace,
-* named profiles with optional room permissions,
+* named profiles with optional room, camera and HA user bindings,
 * administrator-delegated management grants, and
 * the assignment of paired clients to those profiles.
 
@@ -27,6 +27,7 @@ import math
 import re
 import unicodedata
 from typing import Any
+from uuid import uuid4
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
@@ -111,6 +112,24 @@ _UNCHANGED = object()
 def _room_list(value: Any) -> list[str] | None:
     """Never coerce an empty/invalid list to unrestricted access."""
     return None if value is None else sorted(_dashboard_order(value, path="allowed_area_ids"))
+
+
+def _camera_list(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    ids = _dashboard_order(value, path="allowed_camera_ids")
+    if any(not re.fullmatch(r"(?:camera|image)\.[a-z0-9_]+", eid) for eid in ids):
+        raise ValidationError("expected camera or image entities", path="allowed_camera_ids")
+    return sorted(ids)
+
+
+def admin_managed(profile: Mapping[str, Any]) -> bool:
+    """The existing iPhone editor knows only about room lists."""
+    return "ha_user_id" in profile or profile.get("allowed_camera_ids") is not None
+
+
+def _can_delegate(profile: Mapping[str, Any]) -> bool:
+    return not admin_managed(profile) and profile.get("allowed_area_ids") is None
 
 
 def _default_profile() -> dict[str, Any]:
@@ -452,6 +471,7 @@ def _validate_document(value: Any) -> dict[str, Any]:
         raise ValidationError(
             "the default profile is required", path="configuration.profiles"
         )
+    linked_users = set()
     for profile_id, profile in profiles.items():
         normalized_id = _require_identifier(
             profile_id, field="configuration.profiles key"
@@ -478,6 +498,14 @@ def _validate_document(value: Any) -> dict[str, Any]:
         # No migration write. Old profiles without an ACL retain full access.
         if "allowed_area_ids" in profile:
             profile["allowed_area_ids"] = _room_list(profile["allowed_area_ids"])
+        if "allowed_camera_ids" in profile:
+            profile["allowed_camera_ids"] = _camera_list(profile["allowed_camera_ids"])
+        if "ha_user_id" in profile:
+            uid = _require_identifier(profile["ha_user_id"], field="ha_user_id")
+            if (uid != profile["ha_user_id"] or uid in linked_users or profile_id == DEFAULT_PROFILE_ID
+                    or not {"allowed_area_ids", "allowed_camera_ids"}.issubset(profile)):
+                raise ValidationError("invalid or duplicate user profile", path="ha_user_id")
+            linked_users.add(uid)
         # Additive migration: keep tile order outside replaceable settings so
         # old clients cannot accidentally remove it with a settings update.
         profile["dashboard_layout"] = _validate_dashboard_layout(
@@ -503,7 +531,7 @@ def _validate_document(value: Any) -> dict[str, Any]:
         # default profile also revokes grants for implicitly assigned clients.
         document["room_managers"] = [
             cid for cid in managers
-            if profiles[assignments.get(cid, DEFAULT_PROFILE_ID)].get("allowed_area_ids") is None
+            if _can_delegate(profiles[assignments.get(cid, DEFAULT_PROFILE_ID)])
         ]
     return document
 
@@ -554,9 +582,24 @@ class ConfigurationManager:
         allowed = self._data["profiles"][profile_id].get("allowed_area_ids")
         return profile_id, None if allowed is None else frozenset(allowed)
 
+    def _assigned_profile(self, client_id: str) -> dict[str, Any]:
+        pid = self._data["client_assignments"].get(client_id, DEFAULT_PROFILE_ID)
+        return self._data["profiles"][pid]
+
+    def camera_access(self, client_id: str) -> frozenset[str] | None:
+        """A camera must also be selected globally and in a permitted room."""
+        if not self._initialized:
+            return frozenset()
+        allowed = self._assigned_profile(client_id).get("allowed_camera_ids")
+        return None if allowed is None else frozenset(allowed)
+
+    def client_user_id(self, client_id: str) -> str | None:
+        """Private HA binding. Never include the auth identifier in an app response."""
+        return self._assigned_profile(client_id).get("ha_user_id")
+
     def manages_rooms(self, client_id: str) -> bool:
         return (client_id in self._data.get("room_managers", ())
-                and self.room_access(client_id)[1] is None)
+                and _can_delegate(self._assigned_profile(client_id)))
 
     async def async_set_room_manager(
         self, client_id: str, enabled: bool, expected_revision: int
@@ -568,7 +611,7 @@ class ConfigurationManager:
             raise ValidationError("must be a boolean", path="can_manage_room_access")
         async with self._lock:
             self._check_revision(_require_revision(expected_revision))
-            if enabled and self.room_access(cid)[1] is not None:
+            if enabled and not _can_delegate(self._assigned_profile(cid)):
                 raise ValidationError("requires an unrestricted profile", path="client_id")
             managers = set(self._data.get("room_managers", ()))
             if (cid in managers) == enabled:
@@ -590,7 +633,11 @@ class ConfigurationManager:
         explicit = normalized_client_id in self._data["client_assignments"]
         return {
             "home": deepcopy(self._data["home"]),
-            "profile": deepcopy(self._data["profiles"][assigned_profile_id]),
+            "profile": {
+                key: deepcopy(value)
+                for key, value in self._data["profiles"][assigned_profile_id].items()
+                if key not in ("ha_user_id", "allowed_camera_ids")
+            },
             "assignment": {
                 "client_id": normalized_client_id,
                 "profile_id": assigned_profile_id,
@@ -786,6 +833,7 @@ class ConfigurationManager:
         expected_revision: int | None = None,
         *,
         allowed_area_ids: Any = _UNCHANGED,
+        allowed_camera_ids: Any = _UNCHANGED,
     ) -> dict[str, Any]:
         """Create a named profile, optionally copying another profile's settings."""
         await self.async_initialize()
@@ -802,6 +850,8 @@ class ConfigurationManager:
                 source = self._data["profiles"].get(copy_from_profile_id)
                 if source is None:
                     raise NotFoundError("profile", copy_from_profile_id)
+                if "ha_user_id" in source:
+                    raise ValidationError("cannot copy a user profile", path="copy_from_profile_id")
                 source_settings = deepcopy(source["settings"])
                 source_layout = deepcopy(source["dashboard_layout"])
             profile_id = self._unique_profile_id(normalized_name)
@@ -816,6 +866,10 @@ class ConfigurationManager:
                 profile["allowed_area_ids"] = _room_list(allowed_area_ids)
             elif copy_from_profile_id is not None and "allowed_area_ids" in source:
                 profile["allowed_area_ids"] = deepcopy(source["allowed_area_ids"])
+            if allowed_camera_ids is not _UNCHANGED:
+                profile["allowed_camera_ids"] = _camera_list(allowed_camera_ids)
+            elif copy_from_profile_id is not None and "allowed_camera_ids" in source:
+                profile["allowed_camera_ids"] = deepcopy(source["allowed_camera_ids"])
             candidate = deepcopy(self._data)
             candidate["profiles"][profile_id] = profile
             await self._commit(candidate)
@@ -829,6 +883,7 @@ class ConfigurationManager:
         expected_revision: int | None = None,
         *,
         allowed_area_ids: Any = _UNCHANGED,
+        allowed_camera_ids: Any = _UNCHANGED,
     ) -> dict[str, Any]:
         """Update profile fields without replacing unedited data or assignments."""
         await self.async_initialize()
@@ -844,10 +899,14 @@ class ConfigurationManager:
             existing = self._data["profiles"].get(normalized_profile_id)
             if existing is None:
                 raise NotFoundError("profile", normalized_profile_id)
+            if "ha_user_id" in existing:
+                raise ValidationError("edit this profile via user access", path="profile_id")
             candidate = deepcopy(self._data)
             profile = candidate["profiles"][normalized_profile_id]
             if allowed_area_ids is not _UNCHANGED:
                 profile["allowed_area_ids"] = _room_list(allowed_area_ids)
+            if allowed_camera_ids is not _UNCHANGED:
+                profile["allowed_camera_ids"] = _camera_list(allowed_camera_ids)
             if normalized_name is not None:
                 profile["name"] = normalized_name
             if safe_settings is not None:
@@ -857,6 +916,44 @@ class ConfigurationManager:
             profile["revision"] = existing["revision"] + 1
             await self._commit(candidate)
             return deepcopy(self._data["profiles"][normalized_profile_id])
+
+    async def async_set_user_access(
+        self, user_id: str, *, allowed_area_ids: list[str] | None,
+        allowed_camera_ids: list[str] | None, assign_client_ids: list[str],
+        expected_revision: int,
+    ) -> str:
+        """Create or edit one private user profile and assign devices atomically."""
+        await self.async_initialize()
+        uid = _require_identifier(user_id, field="ha_user_id")
+        rooms = _room_list(allowed_area_ids)
+        cameras = _camera_list(allowed_camera_ids)
+        clients = _dashboard_order(assign_client_ids, path="assign_client_ids")
+        async with self._lock:
+            self._check_revision(_require_revision(expected_revision))
+            candidate = deepcopy(self._data)
+            profiles = candidate["profiles"]
+            profile = next((p for p in profiles.values() if p.get("ha_user_id") == uid), None)
+            if profile is None:
+                # Do not expose HA names or ids to the paired devices. Never
+                # reuse an old profile id (layouts, photos and client caches).
+                names = {p["name"].casefold() for p in profiles.values()}
+                number = 1
+                while f"nutzerprofil {number}" in names:
+                    number += 1
+                pid = "user-" + uuid4().hex
+                profile = profiles[pid] = {
+                    **_default_profile(), "id": pid, "name": f"Nutzerprofil {number}",
+                    "ha_user_id": uid,
+                }
+            elif profile["allowed_area_ids"] != rooms or profile["allowed_camera_ids"] != cameras:
+                profile["revision"] += 1
+            profile["allowed_area_ids"] = rooms
+            profile["allowed_camera_ids"] = cameras
+            for cid in clients:
+                candidate["client_assignments"][cid] = profile["id"]
+            if candidate != self._data:
+                await self._commit(candidate)
+            return profile["id"]
 
     async def async_delete_profile(
         self, profile_id: str, expected_revision: int | None
@@ -873,7 +970,7 @@ class ConfigurationManager:
             if normalized_profile_id not in self._data["profiles"]:
                 raise NotFoundError("profile", normalized_profile_id)
             candidate = deepcopy(self._data)
-            if (candidate["profiles"][normalized_profile_id].get("allowed_area_ids") is not None
+            if (not _can_delegate(candidate["profiles"][normalized_profile_id])
                     and normalized_profile_id in candidate["client_assignments"].values()):
                 raise ValidationError("Reassign devices before deleting a restricted profile", path="profile_id")
             del candidate["profiles"][normalized_profile_id]
