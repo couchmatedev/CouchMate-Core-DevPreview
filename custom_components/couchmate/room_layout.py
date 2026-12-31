@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from typing import Any
 from uuid import UUID
 
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from .configuration import ValidationError, _dashboard_order
+from .const import DOMAIN
 from .room_access import client_areas
 from .washdata import washdata_entry_id
 
@@ -26,6 +29,43 @@ _APPEARANCE = {
     "text_color": ("white", "black", "couchMate", "ice", "amber", "violet"),
 }
 _ART = {"frame": ("black", "walnut", "oak", "none"), "mat": ("charcoal", "warm", "black", "none")}
+_STUDIO = "studio_layouts"
+_DASHBOARDS = {"@weather", "@energy", "@security"}
+
+
+def has_studio(settings: dict) -> bool:
+    companion = settings.get("companion")
+    return isinstance(companion, dict) and _STUDIO in companion
+
+
+def _rectangle(tile):
+    return tile["x"], tile["y"], tile["w"], tile["h"]
+
+
+def _studio_shape(layout, *, placeholders=False) -> bool:
+    if not isinstance(layout, dict) or set(layout) != {"tiles"}:
+        return False
+    tiles = layout["tiles"]
+    if not isinstance(tiles, list) or len(tiles) > 24:
+        return False
+    sources, occupied = set(), set()
+    for tile in tiles:
+        if not isinstance(tile, dict) or set(tile) != {"id", "x", "y", "w", "h"}:
+            return False
+        item = tile["id"]
+        if not isinstance(item, str) or item in sources or (not item and not placeholders):
+            return False
+        if item:
+            sources.add(item)
+        x, y, w, h = _rectangle(tile)
+        if (not all(type(n) is int for n in (x, y, w, h))
+                or x < 0 or y < 0 or w < 2 or h < 2 or x + w > 12 or y + h > 8):
+            return False
+        cells = {(i, j) for i in range(x, x + w) for j in range(y, y + h)}
+        if not occupied.isdisjoint(cells):
+            return False
+        occupied.update(cells)
+    return True
 
 
 def _photo_id(value) -> bool:
@@ -91,11 +131,76 @@ class RoomLayout:
             device = dr.async_get(hass).async_get(entry.device_id) if entry and entry.device_id else None
             if device and washdata_entry_id(device) is not None:
                 entities["washdata:" + device.id] = area
-        return cls(areas, entities)
+        return cls(areas, entities, runtime=hass.data[DOMAIN])
 
-    def __init__(self, areas, entities):
+    @classmethod
+    def unrestricted_studio(cls, hass):
+        """Only regular room selections may be placed, never security-only cameras."""
+        from .room_entities import _effective_client_entity_ids, entity_area
+        registry, devices = er.async_get(hass), dr.async_get(hass)
+        runtime = hass.data[DOMAIN]
+        excluded = set(runtime.get("excluded_entities", ()))
+        entities = {}
+        for eid in _effective_client_entity_ids(hass, include_security=False):
+            entry = registry.async_get(eid)
+            if eid in excluded or not entry or entry.disabled or hass.states.get(eid) is None:
+                continue
+            device = devices.async_get(entry.device_id) if entry.device_id else None
+            if area := entity_area(hass, eid, entry, device):
+                entities[eid] = area
+        return cls(frozenset(ar.async_get(hass).areas), entities, runtime=runtime, restricted=False)
+
+    def __init__(self, areas, entities, *, runtime=None, restricted=True):
         self.areas = areas
         self.entities = entities
+        self.restricted = restricted
+        self.studio_areas = areas
+        if runtime is None:
+            return
+        selected = set(runtime.get("selection_model", {}).get("areas", {}))
+        selected.update(runtime.get("areas", []))
+        selected.update(entities.values())
+        self.studio_areas = areas.intersection(selected)
+
+    def _studio_visible(self, area, item):
+        return ((not self.restricted and item in _DASHBOARDS)
+                or (self._card(area, item) and re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", item) is not None))
+
+    def _studio_layouts(self, layouts):
+        """Reserve hidden rectangles without exposing their sources."""
+        return {
+            area: {"tiles": [
+                {**tile, "id": tile["id"] if self._studio_visible(area, tile["id"]) else ""}
+                for tile in layout["tiles"]
+            ]}
+            for area, layout in layouts.items()
+            if area in self.studio_areas and _studio_shape(layout)
+        }
+
+    def _merge_studio(self, area, layout, previous):
+        if not _studio_shape(layout, placeholders=True):
+            raise ValidationError("invalid studio layout", path="settings.companion.studio_layouts")
+        if area not in self.studio_areas:
+            raise PermissionError("outside profile scope")
+        hidden = {
+            _rectangle(tile): tile
+            for tile in previous["tiles"]
+            if not self._studio_visible(area, tile["id"])
+        } if _studio_shape(previous) else {}
+        for tile in layout["tiles"]:
+            if tile["id"] == "":
+                # The client may echo an anonymized tile, never move or invent one.
+                original = hidden.pop(_rectangle(tile), None)
+                if original is None:
+                    raise PermissionError("outside profile scope")
+                tile["id"] = original["id"]
+            elif not self._studio_visible(area, tile["id"]):
+                raise PermissionError("outside profile scope")
+        # Also support a client omitting placeholders. Reject edits which
+        # would cover any reserved rectangle after restoring hidden tiles.
+        layout["tiles"].extend(hidden.values())
+        if not _studio_shape(layout):
+            raise PermissionError("outside profile scope")
 
     def _room(self, key: Any) -> bool:
         return isinstance(key, str) and key.removeprefix("core:area:") in self.areas
@@ -122,13 +227,23 @@ class RoomLayout:
         return result
 
     def settings(self, settings: dict) -> dict:
+        if not self.restricted:
+            result = deepcopy(settings)
+            if has_studio(result):
+                companion = result["companion"]
+                layouts = companion.pop(_STUDIO)
+                if isinstance(layouts, dict):
+                    companion[_STUDIO] = self._studio_layouts(layouts)
+            return result
         # Project only the typed settings used by the apps. Unknown fields
         # can contain private entity IDs and remain untouched in storage.
         result = {}
         if isinstance(values := settings.get("companion"), dict):
             companion = {}
             for key, value in values.items():
-                if key in _ROOM_LISTS and isinstance(value, list):
+                if key == _STUDIO and isinstance(value, dict):
+                    companion[key] = self._studio_layouts(value)
+                elif key in _ROOM_LISTS and isinstance(value, list):
                     companion[key] = _visible_order(value, self._room)
                 elif key == "hero_room_id" and (value == "" or self._room(value)):
                     companion[key] = value
@@ -155,9 +270,35 @@ class RoomLayout:
         return result
 
     def merge_settings(self, stored: dict, proposed: Any) -> dict:
-        if not isinstance(proposed, dict) or self.settings(proposed) != proposed:
+        if not isinstance(proposed, dict):
             raise PermissionError("outside profile scope")
-        return _merge_changes(stored, self.settings(stored), proposed)
+        # Studio tiles have explicit coordinates, unlike reorderable lists. Keep
+        # them out of _merge_changes, including on writes from older apps.
+        original = deepcopy(stored)
+        updated = deepcopy(proposed)
+        saved = original["companion"].pop(_STUDIO) if has_studio(original) else None
+        supplied = has_studio(updated)
+        layouts = updated["companion"].pop(_STUDIO) if supplied else None
+        if self.restricted:
+            if self.settings(updated) != updated:
+                raise PermissionError("outside profile scope")
+            updated = _merge_changes(original, self.settings(original), updated)
+        if not supplied and not isinstance(saved, dict):
+            return updated
+        if not isinstance(updated.setdefault("companion", {}), dict):
+            raise ValidationError("must be an object", path="settings.companion")
+        if not supplied:
+            updated["companion"][_STUDIO] = saved
+            return updated
+        if not isinstance(layouts, dict):
+            raise ValidationError("invalid studio layout", path="settings.companion.studio_layouts")
+        saved = saved if isinstance(saved, dict) else {}
+        for area, layout in layouts.items():
+            self._merge_studio(area, layout, saved.get(area))
+        # An explicit {} disables Studio in visible rooms only.
+        layouts.update({area: value for area, value in saved.items() if area not in self.studio_areas})
+        updated["companion"][_STUDIO] = layouts
+        return updated
 
     def layout(self, layout: dict) -> dict:
         result = {k: layout[k] for k in ("revision", "profile_id") if k in layout}

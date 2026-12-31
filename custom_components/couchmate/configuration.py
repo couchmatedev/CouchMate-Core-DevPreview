@@ -1108,7 +1108,9 @@ class ConfigurationManager:
         settings: Mapping[str, Any],
         expected_revision: int | None,
     ) -> dict[str, Any]:
-        """Replace the settings of the profile effective for a client."""
+        """Merge the settings visible to the client under the revision lock."""
+        from .room_layout import RoomLayout, has_studio
+
         await self.async_initialize()
         normalized_client_id = _require_identifier(client_id, field="client_id")
         safe_settings = _json_copy(settings, path="settings")
@@ -1120,6 +1122,11 @@ class ConfigurationManager:
                 normalized_client_id, DEFAULT_PROFILE_ID
             )
             existing = self._data["profiles"][profile_id]
+            scope = RoomLayout.for_client(self._hass, normalized_client_id)
+            if scope is None and (has_studio(safe_settings) or has_studio(existing["settings"])):
+                scope = RoomLayout.unrestricted_studio(self._hass)
+            if scope is not None:
+                safe_settings = scope.merge_settings(existing["settings"], safe_settings)
             if safe_settings == existing["settings"]:
                 return deepcopy(existing)
             candidate = deepcopy(self._data)

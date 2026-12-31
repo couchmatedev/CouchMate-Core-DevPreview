@@ -310,7 +310,7 @@ class CouchMateInfoView(HomeAssistantView):
         hass = request.app["hass"]
         return web.json_response({
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.22",
+            "version": "1.4.0-beta.23",
             "domain": DOMAIN,
             "filtered_entities_count": len(hass.data.get(DOMAIN, {}).get("entities", [])),
             "pairing": True,
@@ -468,7 +468,7 @@ class CouchMateClientInfoView(HomeAssistantView):
         return web.json_response({
             "client_id": client_id,
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.22",
+            "version": "1.4.0-beta.23",
             "status": "active",
             "entities_count": count,
         }, headers={"Cache-Control": "no-store"})
@@ -812,7 +812,7 @@ class CouchMateClientEntitiesView(HomeAssistantView):
             if configured_weather_entity
             else [entity_id for entity_id in selected if entity_id.startswith("weather.")]
         )
-        if live or scope is not None:
+        if scope is not None:
             weather_entity_ids = []
         elif not weather_entity_ids:
             weather_entity_ids = [state.entity_id for state in hass.states.async_all("weather") if state.state not in ("unknown", "unavailable")]
@@ -827,23 +827,26 @@ class CouchMateClientEntitiesView(HomeAssistantView):
                     "attributes": dict(weather_state.attributes),
                     "forecast": [],
                 }
-                try:
-                    response = await hass.services.async_call(
-                        "weather",
-                        "get_forecasts",
-                        {"type": "daily"},
-                        blocking=True,
-                        target={"entity_id": weather_entity_id},
-                        return_response=True,
-                    )
-                    if isinstance(response, dict):
-                        entity_response = response.get(weather_entity_id, response)
-                        if isinstance(entity_response, dict):
-                            forecast = entity_response.get("forecast", [])
-                            if isinstance(forecast, list):
-                                weather["forecast"] = forecast[:3]
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("Unable to load daily weather forecast for %s: %s", weather_entity_id, err)
+                # The editor needs the current temperature. Keep the forecast
+                # service out of the frequent live state requests.
+                if not live:
+                    try:
+                        response = await hass.services.async_call(
+                            "weather",
+                            "get_forecasts",
+                            {"type": "daily"},
+                            blocking=True,
+                            target={"entity_id": weather_entity_id},
+                            return_response=True,
+                        )
+                        if isinstance(response, dict):
+                            entity_response = response.get(weather_entity_id, response)
+                            if isinstance(entity_response, dict):
+                                forecast = entity_response.get("forecast", [])
+                                if isinstance(forecast, list):
+                                    weather["forecast"] = forecast[:3]
+                    except Exception as err:  # noqa: BLE001
+                        _LOGGER.debug("Unable to load daily weather forecast for %s: %s", weather_entity_id, err)
 
         screenshot_request = None
         energy_dashboard = {"enabled": False}

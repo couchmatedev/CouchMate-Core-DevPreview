@@ -29,12 +29,12 @@ from .configuration import ConfigurationManager, ConflictError, NotFoundError, V
 from .const import BACKGROUND_MANAGER, CONFIGURATION_MANAGER, DEFAULT_PROFILE_ID, DOMAIN, PAIRING_MANAGER
 from .pairing import PairingManager, PairingSession, PairingStatus
 from .room_access import access_fields, client_areas
-from .room_layout import RoomLayout
+from .room_layout import RoomLayout, has_studio
 
 _VARIANTS = {VARIANT_THUMBNAIL, VARIANT_1080P, VARIANT_2160P}
 _REVISION_RE = re.compile(r"^[a-f0-9]{64}$")
 _PAIRING_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
-_CLIENT_REPRESENTATION_VERSION = 3
+_CLIENT_REPRESENTATION_VERSION = 4
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -313,6 +313,8 @@ def _client_response(request: web.Request, client_id: str) -> web.Response:
             "settings": scope.settings(profile["settings"]),
             "dashboard_layout": scope.layout(profile["dashboard_layout"]),
         }
+    elif has_studio(profile["settings"]):
+        profile["settings"] = RoomLayout.unrestricted_studio(hass).settings(profile["settings"])
     # Legacy, free-form home settings can refer to unrelated rooms.
     home = (_public_home(effective["home"], allowed_area_ids) if scope is None else
             {"rooms": {}, "room_order": profile["dashboard_layout"]["room_order"]})
@@ -329,7 +331,8 @@ def _client_response(request: web.Request, client_id: str) -> web.Response:
     if manager.manages_configurator(client_id):
         capabilities.append("configurator:manage")
     authorization_scope = json.dumps([
-        client_id, sorted(allowed_area_ids), fields, scope.entities if scope else {}, capabilities
+        client_id, sorted(allowed_area_ids), fields, scope.entities if scope else {}, capabilities,
+        profile["settings"]["companion"]["studio_layouts"] if has_studio(profile["settings"]) else None,
     ], sort_keys=True)
     client_device_name = str(client.get("device_name", "Apple TV"))
     etag_value = hashlib.sha256(
@@ -414,19 +417,17 @@ class V2ClientSettingsView(HomeAssistantView):
             return _error("capability_required", 403)
         try:
             body = await _json_body(request)
-            if not _pairing(hass).client_has_capability(client_id, "configuration:write"):
+            if (await _client_id(request) != client_id
+                    or not _pairing(hass).client_has_capability(client_id, "configuration:write")):
                 return _error("unauthorized", 401)
             manager = _configuration(hass)
             settings = body.get("settings")
             expected = _expected_revision(manager, body)
             if set(body) != {"expected_revision", "settings"}:
                 raise ValidationError("unsupported fields", path="settings")
-            scope = RoomLayout.for_client(hass, client_id)
-            if scope is not None:
-                saved = manager.client_snapshot(client_id)["profile"]["settings"]
-                settings = scope.merge_settings(saved, settings)
             await manager.async_update_assigned_profile_settings(client_id, settings, expected)
-            if not _pairing(hass).client_has_capability(client_id, "configuration:write"):
+            if (await _client_id(request) != client_id or manager is not _configuration(hass)
+                    or not _pairing(hass).client_has_capability(client_id, "configuration:write")):
                 return _error("unauthorized", 401)
             return _client_response(request, client_id)
         except Exception as err:  # noqa: BLE001
