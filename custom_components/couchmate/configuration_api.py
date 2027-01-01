@@ -1160,10 +1160,16 @@ class V2AdminStudioView(HomeAssistantView):
                 data["energy_dashboard"] = {key: energy[key] for key in
                     ("enabled", "totals", "unit", "hourly", "current_power_w") if key in energy}
             registry = ar.async_get(hass)
+            background_areas = _allowed_area_ids(hass)
             rooms = {}
             for area in sorted(scope.studio_areas):
                 if (entry := registry.async_get_area(area)) is not None:
                     rooms[area] = {"id": area, "name": entry.name, "entities": []}
+                    if area in background_areas:
+                        metadata = _backgrounds(hass).effective_background_for_area(area)
+                        background = _public_background(area, metadata, admin=True)
+                        if background and VARIANT_1080P in background["variants"]:
+                            rooms[area]["has_background"] = True
             for eid, area in sorted(scope.entities.items()):
                 if area not in rooms or (state := hass.states.get(eid)) is None:
                     continue
@@ -1505,6 +1511,13 @@ class V2AdminBackgroundView(HomeAssistantView):
         if denied is not None:
             return denied
         hass = request.app["hass"]
+        # Studio previews use the existing effective asset, but the selected
+        # profile and global selection may have changed since the board loaded.
+        if "profile_id" in request.query:
+            profile = _configuration(hass).snapshot()["profiles"].get(request.query["profile_id"])
+            if (profile is None or area_id not in _allowed_area_ids(hass)
+                    or area_id not in RoomLayout.for_studio_profile(hass, profile).studio_areas):
+                return _error("not_found", 404)
         if (
             ar.async_get(hass).async_get_area(area_id) is None
             and _backgrounds(hass).background_override_for_area(area_id) is None
@@ -1513,9 +1526,10 @@ class V2AdminBackgroundView(HomeAssistantView):
         variant = request.query.get("variant", VARIANT_THUMBNAIL)
         if variant not in _VARIANTS:
             return _error("not_found", 404)
-        return _effective_area_file_response(
+        response = _effective_area_file_response(
             request, area_id, variant, immutable=False
         )
+        return _no_store(response) if "profile_id" in request.query else response
 
     async def put(self, request, area_id: str):
         denied = _require_admin(request)

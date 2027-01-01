@@ -54,7 +54,8 @@ DOCUMENT = r'''<!doctype html>
 #studio #board{container-type:inline-size;isolation:isolate;position:relative;overflow:hidden;width:100%;aspect-ratio:16/9;
  background:#122036;border-radius:clamp(10px,2vw,26px);box-shadow:0 12px 30px #03080c42,inset 0 0 0 1px #ffffff18;
  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;user-select:none;-webkit-user-select:none}
-#studio .cm-horizon,#studio .plane{position:absolute;inset:0;width:100%;height:100%;z-index:-1}
+#studio .cm-horizon,#studio #roomBackground,#studio .plane{position:absolute;inset:0;width:100%;height:100%;z-index:-1}
+#studio #roomBackground{object-fit:cover;filter:brightness(.5);pointer-events:none}
 #studio .plane{z-index:1}
 #studio .tv-header{height:14.5%;display:flex;align-items:center;gap:2cqw;padding:0 4cqw;font-size:max(9px,2.1cqw)}
 #studio .tv-header b{display:flex;align-items:center;min-width:0;margin-right:auto;gap:1cqw;font-weight:600;font-size:max(11px,2.66cqw)}
@@ -184,11 +185,22 @@ DOCUMENT = r'''<!doctype html>
 #studio .wide .art~.value,#studio .tall .art~.value{max-width:100%}
 #studio.preview-mode .workspace{display:block}
 #studio.preview-mode .inspector,#studio.preview-mode .fields,#studio.preview-mode .edit-only,#studio.preview-mode .below{display:none}
-#studio dialog{padding:18px;color:inherit;background:#141c20;border:1px solid var(--line);border-radius:20px;width:min(480px,95vw);max-height:85dvh}
+#studio dialog{padding:18px;color:inherit;background:#141c20;border:1px solid var(--line);border-radius:20px;width:min(490px,95vw);max-height:90dvh}
 #studio dialog::backdrop{background:#030b11b3;backdrop-filter:blur(5px)}
-#studio #choices{display:grid;gap:7px;margin-top:15px}
-#studio #choices button{justify-content:flex-start;text-align:left}
-#studio #choices small{font-weight:400;display:block;color:var(--muted);margin-top:3px;overflow-wrap:anywhere}
+#studio #picker[open]{display:flex;flex-direction:column;gap:14px;overflow:auto;overflow-wrap:anywhere}
+#studio #picker h3{margin:0;font-size:20px}
+#studio #pickerRoom{color:var(--accent);font-size:14px;font-weight:600;margin-top:3px}
+#studio #pickerSections{overflow:auto;overscroll-behavior:contain;min-height:110px}
+#studio #picker h4{margin:0 0 8px;font-size:15px}
+#studio #placedGroup{margin-top:18px}
+#studio .card-choices{display:grid;gap:7px}
+#studio .card-choices button{justify-content:flex-start;text-align:left;gap:12px}
+#studio .card-choices .icon{color:var(--accent)}
+#studio .card-choices small{font-weight:400;display:block;color:var(--muted);margin-top:3px}
+#studio #pickerHelp{border-top:1px solid var(--line);padding-top:12px;display:grid;gap:7px}
+#studio #pickerHelp p{font-size:14px}
+#studio #pickerHelp a{display:flex;align-items:center;justify-content:center;min-height:44px;padding:8px;
+ border-radius:13px;font-weight:650;font-size:15px;background:var(--soft);color:#72ecda;text-decoration:none}
 @media(max-width:1020px){
  #studio .workspace{grid-template-columns:1fr}
  #studio .inspector{padding:16px}
@@ -250,11 +262,12 @@ DOCUMENT = r'''<!doctype html>
       <path fill="#142b3c" d="M0 291l96 31 64 6 52 16 112 21 125 21 195-17 89-10 110-26 117-37v244H0z"/>
       <path fill="#0d1e30" d="M0 325l74 30 95 14 46 18 134 16 127 23 126-9 204-36 154-61v220H0z"/>
     </svg>
+    <img id="roomBackground" alt="" draggable="false" hidden>
     <div class="tv-header"><b><i data-icon="living"></i><span id="tvRoom"></span></b><time id="today"></time><strong id="clock"></strong></div>
     <div id="plane" class="plane"></div>
    </div>
    <div class="row below"><p class="notice" id="hint">Ziehe eine Karte an ihren Platz. An der türkisen Ecke änderst du die Größe.</p>
-    <button class="quiet" id="classic">Klassisches Layout</button>
+    <button class="quiet" id="automatic" hidden>Automatisches Layout</button>
    </div>
   </div>
   <aside class="inspector">
@@ -282,9 +295,22 @@ DOCUMENT = r'''<!doctype html>
   </aside>
  </div>
  <dialog id="picker" aria-labelledby="pickerHeading">
-   <div class="row"><h3 id="pickerHeading" class="grow">Karte hinzufügen</h3>
+   <div class="row"><div class="grow"><h3 id="pickerHeading">Karte hinzufügen</h3><div id="pickerRoom"></div></div>
    <button id="cancel" class="tool" aria-label="Schließen" data-icon="cancel"></button></div>
-   <div id="choices"></div>
+   <div id="pickerSections">
+     <h4>Verfügbare Karten</h4>
+     <p class="notice" id="emptyChoices"></p>
+     <div id="choices" class="card-choices"></div>
+     <div id="placedGroup">
+       <h4>Bereits platziert</h4>
+       <div id="placedChoices" class="card-choices"></div>
+     </div>
+   </div>
+   <div id="pickerHelp">
+     <a id="openDevices" target="_blank" rel="noopener noreferrer">Geräte &amp; Funktionen ↗</a>
+     <p class="notice">Weitere Geräte für diesen Raum im neuen Tab freigeben und die Auswahl speichern. Danach das TV-Studio neu laden. Die Profilrechte gelten weiterhin.</p>
+     <p class="notice warn" id="draftWarning" hidden>Speichere zuerst deine Entwürfe. Beim Neuladen gehen ungespeicherte Änderungen verloren.</p>
+   </div>
  </dialog>
 </section>
 </main><script>
@@ -556,13 +582,19 @@ function starter(items){
  const tiles=[],all=Array.from(items.values()).filter(c=>c.kind!=='unavailable');
  const first=kind=>all.find(c=>c.kind===kind)?.id;
  function add(id,x,y,w,h){if(items.has(id))tiles.push({id,x,y,w,h});}
- add('@weather',0,0,4,4);
- add(first('climate'),0,4,4,4);
- add(first('camera'),4,0,4,5);
- add(all.find(c=>c.kind==='media_player'&&c.active)?.id||first('media_player'),4,5,4,3);
- all.filter(c=>c.kind==='switch'||c.kind==='light').slice(0,4).forEach((c,i)=>add(c.id,8+2*(i%2),2*Math.floor(i/2),2,2));
- add(items.has('@energy')?'@energy':'@security',8,4,4,4);
- if(!tiles.length&&all.length)add(all[0].id,4,2,4,4);
+ const climate=first('climate'),camera=first('camera');
+ const player=all.find(c=>c.kind==='media_player'&&c.active)?.id||first('media_player');
+ const weather=items.has('@weather'),wide=!camera&&!player,span=wide?8:4;
+ add('@weather',0,0,span,4);
+ add(climate,0,weather?4:0,span,4);
+ add(camera,4,0,4,5);
+ add(player,4,5,4,3);
+ const controls=all.filter(c=>c.kind==='switch'||c.kind==='light');
+ const small=controls.concat(all.filter(c=>['cover','sensor','binary_sensor','timer'].includes(c.id.split('.')[0])));
+ small.slice(0,4).forEach((c,i)=>add(c.id,8+2*(i%2),2*Math.floor(i/2),2,2));
+ const wideSummary=wide&&(weather!==Boolean(climate));
+ add(items.has('@energy')?'@energy':'@security',wideSummary?0:8,4,wideSummary?8:4,4);
+ if(!tiles.some(t=>!t.id.startsWith('@')))add(all.find(c=>!c.id.startsWith('@'))?.id,8,0,2,2);
  return tiles;
 }
 
@@ -579,12 +611,21 @@ function unavailable(id){
  return {id,title,name:title,kind:'unavailable',symbol:id?'unknown':'lock',value:'',detail:''};
 }
 function item(id){return items.get(id)||unavailable(id);}
+function cardChoices(){
+ const free=[],placed=[];
+ for(const card of items.values()){
+   const index=draft.tiles.findIndex(t=>t.id===card.id);
+   if(index===-1)free.push(card);
+   else placed.push({card,index});
+ }
+ return {free,placed};
+}
 function options(select,pairs,value){
  select.replaceChildren(...pairs.map(([key,label])=>new Option(label,key)));
  select.value=String(value);
 }
 function pickRoom(id){
- clearCameras();drag=null;swapping=false;picker.close();
+ clearBackground();clearCameras();drag=null;swapping=false;picker.close();
  area=data.rooms.find(r=>r.id===id)||data.rooms[0];
  byID('workspace').hidden=!area;
  byID('empty').hidden=!!area;
@@ -606,6 +647,7 @@ function pickRoom(id){
      saved:!!saved,initial:JSON.stringify(tiles),past:[],future:[]});
  }
  draft=drafts.get(area.id);
+ loadBackground();
  render();
  const url=configRoute();url.searchParams.set('room',area.id);url.searchParams.set('profile_id',data.profile_id);
  history.replaceState({},'',url);
@@ -625,18 +667,21 @@ function render(){
  byID('preview').innerHTML=preview?icon('edit')+'Bearbeiten':icon('preview')+'TV-Ansicht';
  const other=Array.from(drafts.values()).filter(d=>d!==draft&&dirty(d)).length;
  for(const o of room.options)o.textContent=data.rooms.find(r=>r.id===o.value).name+(drafts.has(o.value)&&dirty(drafts.get(o.value))?' •':'');
- byID('dirty').textContent=dirty(draft)?'Entwurf':draft.saved?'Gespeichert':'Vorschlag';
+ byID('dirty').textContent=dirty(draft)?'Entwurf':draft.saved?'Gespeichert':'Automatisch';
  byID('undo').disabled=!draft.past.length;
  byID('redo').disabled=!draft.future.length;
- byID('classic').hidden=!draft.saved;
- byID('classic').disabled=conflict||draft.tiles.some(t=>!t.id);
+ byID('automatic').hidden=!draft.saved;
+ byID('automatic').disabled=conflict||draft.tiles.some(t=>!t.id);
  save.disabled=conflict||(draft.saved&&!dirty(draft))||!draft.tiles.some(t=>t.id);
  save.textContent='TV-Layout speichern';
  const t=focused(),i=draft.index;
  byID('current').hidden=!t?.id;
  if(t?.id){
-   const unplaced=[...items.values()].filter(c=>!draft.tiles.some(tile=>tile.id===c.id));
-   options(source,[item(t.id),...unplaced].map(c=>[c.id,c.name]),t.id);
+   const {free,placed}=cardChoices();
+   options(source,[
+     [t.id,item(t.id).name],...free.map(c=>[c.id,c.name]),
+     ...placed.filter(entry=>entry.index!==i).map(({card})=>[card.id,'Tauschen mit '+card.name])
+   ],t.id);
    byID('swap').disabled=draft.tiles.filter(t=>t.id).length<2;
    byID('swap').setAttribute('aria-pressed',String(swapping));
    root.querySelectorAll('[data-size]').forEach(button=>{
@@ -699,9 +744,9 @@ function replace(tile,i=draft.index){
  if(!tile||!draft.tiles[i]?.id)return;
  const next=clone(draft.tiles);next[i]=tile;commit(next,i);
 }
-function exchange(a,b){
+function exchange(a,b,selected=b){
  if(!draft.tiles[a]?.id||!draft.tiles[b]?.id)return;
- const next=clone(draft.tiles);[next[a].id,next[b].id]=[next[b].id,next[a].id];commit(next,b);
+ const next=clone(draft.tiles);[next[a].id,next[b].id]=[next[b].id,next[a].id];commit(next,selected);
 }
 function choose(i){
  if(swapping&&i!==draft.index)exchange(draft.index,i);
@@ -709,16 +754,36 @@ function choose(i){
  plane.querySelector('[data-index="'+i+'"]')?.focus({preventScroll:true});
 }
 function insert(t){
- const list=byID('choices');list.replaceChildren();
- for(const c of items.values()){
-   if(draft.tiles.some(t=>t.id===c.id))continue;
+ const {free,placed}=cardChoices();
+ const list=byID('choices'),existing=byID('placedChoices');
+ list.replaceChildren();existing.replaceChildren();
+ byID('pickerRoom').textContent=area.name;
+ byID('emptyChoices').textContent=free.length?'':placed.length
+   ?'Alle verfügbaren Karten sind bereits platziert. Du kannst sie unten zum Bearbeiten auswählen.'
+   :'Für diesen Raum stehen in diesem Profil noch keine Karten zur Verfügung.';
+ byID('placedGroup').hidden=!placed.length;
+ byID('draftWarning').hidden=!hasEdits();
+ const url=new URL('/couchmate/configurator',location.href);
+ url.searchParams.set('tab','devices');url.searchParams.set('room',area.id);
+ byID('openDevices').href=url.href;
+ function entry(c,subtitle,select){
    const button=document.createElement('button');
-   button.innerHTML=icon(c.symbol)+`<span>${esc(c.name)}<small>${esc(c.id.startsWith('@')?'Dashboard':c.id)}</small></span>`;
-   button.onclick=()=>{picker.close();commit([...draft.tiles,{...t,id:c.id}],draft.tiles.length);};
-   list.append(button);
+   button.innerHTML=icon(c.symbol)+`<span>${esc(c.name)}<small>${esc(subtitle)}</small></span>`;
+   button.onclick=()=>{picker.close();select();};
+   return button;
  }
- if(!list.childElementCount){message('Alle verfügbaren Karten sind bereits platziert.','warn');return;}
+ for(const c of free){
+   list.append(entry(c,c.id.startsWith('@')?'Dashboard':c.id,
+     ()=>commit([...draft.tiles,{...t,id:c.id}],draft.tiles.length)));
+ }
+ for(const {card,index} of placed){
+   const tile=draft.tiles[index];
+   existing.append(entry(card,`Bearbeiten · Spalte ${tile.x+1}, Zeile ${tile.y+1}`,()=>{
+     swapping=false;choose(index);
+   }));
+ }
  picker.showModal();
+ byID('pickerSections').scrollTop=0;
 }
 byID('add').onclick=()=>{
  const space=spaces(draft.tiles)[0];
@@ -732,7 +797,13 @@ byID('swap').onclick=()=>{swapping=!swapping;render();};
 byID('remove').onclick=()=>{
  const next=clone(draft.tiles);next.splice(draft.index,1);commit(next,next.findIndex(t=>t.id));
 };
-source.onchange=()=>{if(items.has(source.value))replace({...focused(),id:source.value});};
+source.onchange=()=>{
+ const id=source.value;
+ if(!items.has(id)||!focused()?.id||focused().id===id)return;
+ const other=draft.tiles.findIndex(tile=>tile.id===id);
+ if(other>=0)exchange(draft.index,other,draft.index);
+ else replace({...focused(),id});
+};
 root.querySelectorAll('[data-size]').forEach(button=>button.onclick=()=>{
  const [w,h]=button.dataset.size.split(',').map(Number);
  replace(resized(draft.tiles,draft.index,w,h));
@@ -821,6 +892,35 @@ window.addEventListener('keydown',event=>{
  plane.querySelector('[data-index="'+i+'"]')?.focus({preventScroll:true});
 });
 
+// The Core serves either the room override or its inherited home image.
+// The mountain illustration remains visible until this room's image decodes.
+const background=byID('roomBackground');
+let backgroundRequest;
+function clearBackground(){
+ backgroundRequest?.abort();backgroundRequest=null;
+ background.hidden=true;
+ if(background.hasAttribute('src')){
+   URL.revokeObjectURL(background.src);background.removeAttribute('src');
+ }
+}
+async function loadBackground(){
+ if(document.hidden||backgroundRequest||!draft||area?.has_background!==true||profile.value!==data.profile_id)return;
+ if(!area.id||area.id==='.'||area.id==='..')return;
+ const request=backgroundRequest=new AbortController();
+ try{
+   const params=new URLSearchParams({profile_id:data.profile_id,variant:'1080p'});
+   const path='/api/couchmate/v2/admin/backgrounds/'+encodeURIComponent(area.id)+'?'+params;
+   const response=await api(path,{signal:request.signal,mode:'same-origin',redirect:'error',cache:'no-store'});
+   const blob=await response.blob();
+   if(request.signal.aborted||!['image/jpeg','image/webp','image/png'].includes(blob.type))return;
+   background.src=URL.createObjectURL(blob);
+   await background.decode();
+   if(!request.signal.aborted)background.hidden=false;
+ }catch(e){
+   if(!request.signal.aborted)clearBackground();
+ }
+}
+
 // No camera URLs, credentials or previous frames are carried between areas.
 const cameras=new Map();
 function dropCamera(id){
@@ -864,8 +964,12 @@ function snapshots(force=false){
  }
 }
 setInterval(()=>snapshots(true),12000);
-document.addEventListener('visibilitychange',()=>snapshots(true));
-window.addEventListener('pagehide',clearCameras);
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden)clearBackground();else loadBackground();
+ snapshots(true);
+});
+window.addEventListener('pagehide',()=>{clearBackground();clearCameras();});
+window.addEventListener('pageshow',event=>{if(event.persisted)loadBackground();});
 window.addEventListener('beforeunload',event=>{
  if(hasEdits()||busy){event.preventDefault();event.returnValue='';}
 });
@@ -874,7 +978,7 @@ function lock(value){
 }
 function accessError(error){
  if(error.message!=='AUTH')return false;
- clearCameras();plane.replaceChildren();drafts.clear();draft=null;items=null;data=null;
+ clearBackground();clearCameras();plane.replaceChildren();drafts.clear();draft=null;items=null;data=null;
  root.hidden=true;
  const notice=byID('coreLoad');notice.hidden=false;
  notice.querySelector('h2').textContent='Administratorzugriff erforderlich';
@@ -888,7 +992,7 @@ async function reload(pid){
  if(hasEdits()&&!confirm('Alle ungespeicherten Entwürfe dieses Profils verwerfen und neu laden?')){
    profile.value=data.profile_id;return;
  }
- const previous=data.profile_id;lock(true);
+ const previous=data.profile_id;lock(true);clearBackground();
  try{
    const response=await api(endpoint+'?'+new URLSearchParams({profile_id:pid}),{cache:'no-store'});
    const next=await response.json();
@@ -896,33 +1000,37 @@ async function reload(pid){
    apply(next,room.value);
  }catch(e){
    if(accessError(e))return;
-   profile.value=previous;
+   profile.value=previous;loadBackground();
    const text='Profil konnte nicht geladen werden. Die bisherige Auswahl bleibt erhalten.';
    if(area)message(text,'error');else byID('empty').textContent=text;
  }finally{lock(false);}
 }
 profile.onchange=()=>reload(profile.value);
 byID('reload').onclick=()=>reload(data.profile_id);
-async function persist(classic){
+async function persist(reset){
  if(busy||!draft||conflict||preview)return;
- if(classic){
-   if(!draft.saved||draft.tiles.some(t=>!t.id)||!confirm('Das eigene TV-Layout für diesen Raum entfernen und das klassische Dashboard wieder anzeigen?'))return;
+ if(reset){
+   if(!draft.saved||draft.tiles.some(t=>!t.id))return;
+   const prompt='TV-Layout für „'+area.name+'“ im Profil „'+profile.selectedOptions[0].textContent+'“ zurücksetzen? '+
+     'Die Karten in diesem Raum werden wieder automatisch angeordnet.'+
+     (dirty(draft)?' Ungespeicherte Änderungen in diesem Raum gehen verloren.':'');
+   if(!confirm(prompt))return;
  }else if(save.disabled||!valid(draft.tiles))return;
- const layout=classic?null:{tiles:clone(draft.tiles)};
+ const layout=reset?null:{tiles:clone(draft.tiles)};
  const payload={expected_revision:data.revision,profile_id:data.profile_id,area_id:area.id,layout};
- lock(true);message('Layout wird gespeichert …');
+ lock(true);message(reset?'Layout wird zurückgesetzt …':'Layout wird gespeichert …');
  try{
    const r=await api(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
    const reply=await r.json();
    if(reply.success!==true||!Number.isInteger(reply.revision))throw Error('Keine Bestätigung');
    data.revision=reply.revision;
-   if(classic){
+   if(reset){
      delete data.layouts[area.id];drafts.delete(area.id);pickRoom(area.id);
    }else{
      Object.defineProperty(data.layouts,area.id,{value:layout,enumerable:true,writable:true,configurable:true});
      draft.saved=true;draft.initial=JSON.stringify(layout.tiles);render();
    }
-   message(classic?'Klassisches Layout wiederhergestellt. Die Vorschau zeigt einen neuen Vorschlag.':
+   message(reset?'„'+area.name+'“ verwendet wieder das automatische Kartenlayout.':
      'TV-Layout im Profil „'+profile.selectedOptions[0].textContent+'“ gespeichert.','ok');
  }catch(e){
    if(accessError(e))return;
@@ -931,7 +1039,7 @@ async function persist(classic){
  }finally{lock(false);}
 }
 save.onclick=()=>persist(false);
-byID('classic').onclick=()=>persist(true);
+byID('automatic').onclick=()=>persist(true);
 const route=configRoute(),initialProfile=route.searchParams.get('profile_id');
 loadCorePage(endpoint+(initialProfile?'?'+new URLSearchParams({profile_id:initialProfile}):''),payload=>apply(payload,route.searchParams.get('room')));
 })();
