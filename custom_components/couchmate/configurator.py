@@ -29,6 +29,7 @@ from .page_layout import render_page
 from .studio import DOCUMENT as STUDIO_DOCUMENT
 from .room_access import client_areas
 from .favorite_rooms import room_suggestions, selection_with_favorites
+from .device_suggestions import suggested_entity_id
 from .flow import normalize_flow_mode
 from .energy_dashboard import energy_enabled
 from .security_dashboard import (
@@ -257,6 +258,7 @@ class _ConfiguratorData:
         if not isinstance(show_room_climate, bool):
             show_room_climate = True
         explicit_entities = set(current.get("explicit_entities", []))
+        excluded_entities = set(current.get("excluded_entities", []))
         # A helper with its own area can belong to a bridge in another area.
         # Display its single approval only in the actual room.
         directly_assigned = {
@@ -350,16 +352,18 @@ class _ConfiguratorData:
                 if device.area_id != area.id:
                     continue
                 device_entities = []
+                candidates = []
                 for entity in entities.entities.values():
                     if entity.disabled or entity.device_id != device.id or entity.entity_id in directly_assigned:
                         continue
                     state = hass.states.get(entity.entity_id)
+                    candidates.append((entity, state))
                     device_entities.append({
                         "entity_id": entity.entity_id,
                         "name": _name(entity, state, entity.entity_id),
                         "domain": entity.entity_id.split(".", 1)[0],
                         "selected": entity.entity_id in explicit_entities,
-                        "excluded": entity.entity_id in current.get("excluded_entities", []),
+                        "excluded": entity.entity_id in excluded_entities,
                     })
                 model_device = dict(dict(model_areas.get(area.id, {})).get("devices", {})).get(device.id, {})
                 mode = model_device.get("mode") if isinstance(model_device, dict) else None
@@ -371,6 +375,7 @@ class _ConfiguratorData:
                     "manufacturer": device.manufacturer or "",
                     "model": device.model or "",
                     "selection_mode": mode,
+                    "suggested_entity_id": suggested_entity_id(device, candidates, excluded_entities),
                     "selected_count": sum(1 for item in device_entities if item["selected"]),
                     "entities": sorted(device_entities, key=lambda x: x["name"].casefold()),
                 })
@@ -868,6 +873,13 @@ HTML = r'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name
 .preview-ring{display:grid;justify-items:center;gap:12px;min-height:284px}.preview-ring .thermo-head{width:100%}.thermo-ring-dial{position:relative;display:grid;place-items:center;width:166px;height:166px;border-radius:50%;background:conic-gradient(var(--accent) 0 72%,#354147 72% 100%);box-shadow:0 0 30px rgba(var(--accent-rgb),.12)}.thermo-ring-dial::after{content:"";position:absolute;inset:11px;border-radius:50%;background:#1a2023;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}.thermo-ring-copy{position:relative;z-index:1;text-align:center}.thermo-ring-copy .thermo-label{margin-bottom:2px}.thermo-ring-target{font-size:34px;font-weight:780;letter-spacing:-.04em}.thermo-ring-current{display:block;margin-top:3px;color:var(--muted);font-size:11px}.thermo-ring-controls{display:flex;align-items:center;justify-content:center;gap:20px}.thermo-ring-controls .thermo-step{width:34px;height:34px;border-radius:50%}
 .preview-ring{width:340px;max-width:100%}
 .choice{align-items:flex-start}.choice>span{min-width:0}.choice .sub{white-space:normal;overflow:visible;text-overflow:clip}.entity{align-items:center}.entity .sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#entityGrid .entity>span{min-width:0;overflow-wrap:anywhere}
+.device-suggestion{grid-column:1/-1;display:flex;align-items:center;gap:12px;padding:14px 20px;border:1px solid var(--accent);border-radius:20px;background:#142b29}
+.device-suggestion .entity{flex:1;min-width:0;background:transparent;border:0;padding:4px 0;min-height:0}
+.device-suggestion .entity .sub{white-space:normal}
+.device-suggestion .suggestion-label{display:block;color:var(--accent);font-size:14px;font-weight:700;margin-bottom:4px}
+.device-suggestion .button{min-height:44px;font-size:15px}
+@media(max-width:760px){.device-suggestion{align-items:stretch;flex-direction:column;padding:16px}}
 </style><style>
 .flow-entry,.flow-content-heading{display:flex;align-items:center;justify-content:space-between;gap:20px}.flow-content-heading h2{margin:0}.flow-content-heading{margin-bottom:12px}.flow-entry .button{flex-shrink:0}.button.secondary{background:var(--card2);color:#fff;border:1px solid var(--line)}.flow-room-label{display:block;font-size:19px;font-weight:700}.flow-mode-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.flow-mode-grid .choice:has(input:checked){outline:2px solid var(--accent);background:#172523}.flow-preview{margin-top:24px;padding:20px;border:1px dashed var(--line);border-radius:18px;text-align:center}.flow-preview-hero{padding:20px;border-radius:12px;background:var(--card2);color:var(--muted);font-size:14px}.flow-preview-deck{display:flex;gap:8px;margin-top:10px;padding:8px;border:1px solid var(--line);border-radius:16px}.flow-preview-item{flex:1;min-width:0;padding:12px 8px;border-radius:10px;background:var(--card2);overflow-wrap:anywhere;font-size:14px}.flow-preview .sub{margin-top:12px;font-size:14px}.flow-candidates-heading{margin:26px 0 14px!important}.entity>span{min-width:0}.flow-remove{width:auto!important;padding:0 12px;font-size:14px!important}.flow-unavailable{color:var(--warning)}
 @media(max-width:900px){.flow-mode-grid{grid-template-columns:1fr}}@media(max-width:760px){.flow-entry{align-items:stretch;flex-direction:column}.entities{grid-template-columns:minmax(0,1fr)}.flow-preview-deck{flex-direction:column}.flow-selected-row{flex-wrap:wrap}.flow-selected-row .order-actions{width:100%;justify-content:flex-end}}
@@ -1521,7 +1533,7 @@ function renderDeviceGrid(){
     for(const d of devices){
         const st=deviceState(d),kind=deviceType(d);
         const subtitle=[deviceTypeName(kind),d.manufacturer,d.model].filter(Boolean).join(' · ');
-        deviceGrid.append(tile(d.name,{text:subtitle,selection:st.mode==='entities'?`${st.entities.size} ${st.entities.size===1?'Funktion':'Funktionen'} gewählt`:''},deviceKind(d),deviceSelectionState(d),()=>{device=d;renderEntities()}));
+        deviceGrid.append(tile(d.name,{text:subtitle,selection:st.mode==='entities'?`${st.entities.size} ${st.entities.size===1?'Funktion':'Funktionen'} gewählt`:''},deviceKind(d),deviceSelectionState(d),()=>{device=d;renderEntities();window.scrollTo({top:0})}));
     }
 }
 function renderRoomSettings(){
@@ -1545,7 +1557,62 @@ function renderRoomSettings(){
 }
 function renderDevices(){showConfigTab('devices',area?.id)}
 
-function renderEntities(){devices.classList.add('hidden');entities.classList.remove('hidden');deviceName.textContent=`${area.name} · ${device.name}`;entityGrid.innerHTML='';let st=deviceState(device);selectWholeDevice.checked=st.mode==='all';selectWholeDevice.onchange=()=>{if(selectWholeDevice.checked)setDeviceState(device.id,{mode:'all',entities:new Set()});else setDeviceState(device.id,{mode:'none',entities:new Set()});renderEntities()};for(const e of device.entities){st=deviceState(device);const row=document.createElement('label');row.className='entity';row.innerHTML=`<input type="checkbox" ${(st.mode==='all'||(st.mode==='entities'&&st.entities.has(e.entity_id)))?'checked':''} ${st.mode==='all'?'disabled':''}><span><b>${esc(e.name)}</b><span class="sub">${esc(e.entity_id)}</span></span>`;const c=row.querySelector('input');c.onchange=()=>{const current=deviceState(device);const ids=current.mode==='entities'?new Set(current.entities):new Set();if(c.checked)ids.add(e.entity_id);else ids.delete(e.entity_id);setDeviceState(device.id,{mode:'entities',entities:ids})};entityGrid.append(row)}}
+function renderEntities(){
+    devices.classList.add('hidden');
+    entities.classList.remove('hidden');
+    deviceName.textContent=area.name+' · '+device.name;
+    entityGrid.innerHTML='';
+    const current=deviceState(device);
+    const all=current.mode==='all';
+    selectWholeDevice.checked=all;
+    selectWholeDevice.onchange=()=>{
+        setDeviceState(device.id,{mode:selectWholeDevice.checked?'all':'none',entities:new Set()});
+        renderEntities();
+    };
+    const suggested=device.entities.length>1 && device.entities.find(e=>e.entity_id===device.suggested_entity_id&&!e.excluded);
+    const ordered=suggested?[suggested,...device.entities.filter(e=>e!==suggested)]:device.entities;
+    let useOnly;
+    function updateAction(){
+        if(!useOnly)return;
+        const state=deviceState(device);
+        const only=state.mode==='entities'&&state.entities.size===1&&state.entities.has(suggested.entity_id);
+        useOnly.disabled=only;
+        useOnly.textContent=only?'Einzige Auswahl':'Nur diese Funktion auswählen';
+    }
+    for(const e of ordered){
+        const row=document.createElement('label');
+        row.className='entity';
+        row.innerHTML='<input type="checkbox"><span><b>'+esc(e.name)+'</b><span class="sub">'+esc(e.entity_id)+'</span></span>';
+        const input=row.querySelector('input');
+        input.checked=all||current.entities.has(e.entity_id);
+        input.disabled=all;
+        input.onchange=()=>{
+            const ids=new Set(deviceState(device).entities);
+            if(input.checked)ids.add(e.entity_id);else ids.delete(e.entity_id);
+            setDeviceState(device.id,{mode:'entities',entities:ids});
+            updateAction();
+        };
+        if(e!==suggested){entityGrid.append(row);continue}
+        const panel=document.createElement('div');
+        panel.className='device-suggestion';
+        const badge=document.createElement('span');
+        badge.className='suggestion-label';
+        badge.textContent='Empfohlen fürs Dashboard · '+deviceTypeName(e.domain);
+        row.querySelector('span').prepend(badge);
+        useOnly=document.createElement('button');
+        useOnly.id='useSuggestedEntity';
+        useOnly.type='button';
+        useOnly.className='button';
+        useOnly.onclick=()=>{
+            setDeviceState(device.id,{mode:'entities',entities:new Set([e.entity_id])});
+            renderEntities();
+            entityGrid.querySelector('input').focus({preventScroll:true});
+        };
+        updateAction();
+        panel.append(row,useOnly);
+        entityGrid.append(panel);
+    }
+}
 function buildSelectionModel(){
     const model={
         version:2, energy_dashboard:{enabled:selected.energyEnabled},

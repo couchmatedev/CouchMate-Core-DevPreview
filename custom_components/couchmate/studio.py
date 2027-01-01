@@ -111,10 +111,10 @@ DOCUMENT = r'''<!doctype html>
 #studio .light.on .art{filter:drop-shadow(0 3px 16px #ffc27c7a)}
 #studio .switch.on{--ico:#80f8d8;background:radial-gradient(ellipse at 17% 25%,#21ad9570,transparent 80%),#132839dc}
 #studio .climate{--ico:#ffa374}
-#studio .climate .value{font-size:min(18cqw,30cqh)}
+#studio .climate .value{font-size:min(18cqw,30cqh);line-height:1.16}
 #studio .climate .has-art{max-width:70%}
 #studio .climate .subvalue{font-size:min(8.7cqw,13cqh);letter-spacing:-.02em}
-#studio .climate .art{width:min(32cqw,48cqh);top:45%}
+#studio .climate .art{width:min(28cqw,33cqh);top:50%}
 #studio .climate.off .art{filter:grayscale(1)}
 #studio .weather .art{width:min(41cqw,56cqh)}
 #studio .media_player{--ico:#fcacbd;background:linear-gradient(122deg,#4b344ae6,#282235f2)}
@@ -138,7 +138,8 @@ DOCUMENT = r'''<!doctype html>
 #studio .face .badge{display:grid;place-items:center;flex:none;width:min(27cqw,36cqh);aspect-ratio:1;border-radius:50%;background:#ffffff14;color:var(--ico,#83d6ed)}
 #studio .badge .icon{width:60%;height:60%}
 #studio .on .badge{background:#ffde9e2b;box-shadow:0 0 10cqw #ffb85c50}
-#studio .mini.climate .value{font-size:min(25cqw,40cqh)}
+#studio .mini.climate .label{font-size:min(10cqw,18cqh)}
+#studio .mini.climate .value{font-size:min(23cqw,38cqh)}
 #studio .mini.climate .badge{width:min(20cqw,33cqh);background:none;box-shadow:none}
 #studio .mini.climate .badge .icon{width:100%;height:100%}
 #studio .wide{flex-direction:row;align-items:center;justify-content:space-between;gap:4cqh;padding-inline:13cqh}
@@ -146,8 +147,11 @@ DOCUMENT = r'''<!doctype html>
 #studio .wide .value{font-size:32cqh;flex:none;max-width:42%}
 #studio .wide .subvalue{font-size:18cqh;max-width:29%}
 #studio .wide .art{position:static;transform:none;width:62cqh;flex:none}
-#studio .wide.climate .value{font-size:34cqh}
-#studio .wide.climate .subvalue{font-size:20cqh;white-space:normal}
+#studio .wide.climate{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-content:center;padding-inline:10cqh}
+#studio .wide.climate .label{grid-column:1;max-width:100%;font-size:min(5cqw,17cqh);gap:3cqh}
+#studio .wide.climate .value{grid-column:1;max-width:100%;font-size:34cqh}
+#studio .wide.climate .subvalue{grid-area:1/2/3/3;max-width:min(32cqw,94cqh);font-size:18cqh;white-space:normal}
+#studio .wide.climate .art{grid-area:1/3/3/4;width:min(17cqw,54cqh)}
 #studio .tall{align-items:center;text-align:center;gap:5cqh}
 #studio .tall .label{font-size:12cqw}
 #studio .tall .value{font-size:20cqw}
@@ -471,7 +475,8 @@ const numeric=v=>v==null||v===''||typeof v==='boolean'||!Number.isFinite(+v)?nul
 const fmt=(n,d=1)=>n.toLocaleString('de-DE',{maximumFractionDigits:d});
 const usable=e=>e&&!!e.state&&!['unknown','unavailable'].includes(e.state);
 function device(e){
- const [domain]=e.entity_id.split('.'), a=e.attributes||{}, s=e.state, title=e.name||e.entity_id;
+ const [domain]=e.entity_id.split('.'), a=e.attributes||{}, s=e.state;
+ const title=domain==='climate'?(String(e.name??'').trim()||'Klima'):(e.name||e.entity_id);
  const result={id:e.entity_id,title,name:title,kind:domain,symbol:domain,value:'',detail:'',active:s==='on'};
  if(!usable(e))return {...result,kind:'unavailable',symbol:'unknown',value:'Nicht verfügbar'};
  const state=({on:'An',off:'Aus',closed:'Zu',open:'Offen',opening:'Öffnet',closing:'Schließt',
@@ -486,7 +491,7 @@ function device(e){
    result.symbol='plug';result.value=state;
  }else if(domain==='climate'){
    const current=numeric(a.current_temperature), target=numeric(a.temperature), humidity=numeric(a.current_humidity??a.humidity);
-   result.title='Klima';result.value=current===null?state:fmt(current)+'°';
+   result.value=current===null?state:fmt(current)+'°';
    result.detail=[target!==null?'Ziel '+fmt(target)+'°':'',humidity!==null&&humidity>=0&&humidity<=100?fmt(humidity,0)+' %':''].filter(Boolean).join(' · ');
    result.active=s!=='off';result.fraction=(target??current)!==null?((target??current)-5)/25:null;
    result.mode=({auto:'Automatisch',heat_cool:'Heizen/Kühlen',dry:'Trocknen',fan_only:'Lüften'})[s]||state;
@@ -500,6 +505,12 @@ function device(e){
  }else{
    result.kind='generic';result.symbol=({cover:'cover',timer:'timer',scene:'scene',script:'script',binary_sensor:'contact'})[domain]||'sensor';
    result.value=['scene','script'].includes(domain)?(s==='on'?'Aktiv':'Bereit'):state;
+   if(domain==='cover'){
+     const pos=numeric(a.current_position);
+     result.active=s==='open'||s==='opening';
+     if(s==='closed') result.value='Geschlossen';
+     if(s==='open'||s==='stopped') result.value=pos>0&&pos<100?fmt(pos,0)+' %':(s==='stopped'?'Gestoppt':state);
+   }
    if(domain==='sensor'&&numeric(s)!==null) result.value=fmt(+s,2)+(a.unit_of_measurement?' '+a.unit_of_measurement:'');
  }
  return result;
@@ -581,7 +592,6 @@ function face(c,t,i){
  const forecast=c.kind==='weather'&&t.w>=4&&t.h>=3&&(c.hours.length||c.days.length);
  const wide=!mini&&!large&&!forecast&&ratio>2.35,tall=!mini&&!large&&!forecast&&ratio<1/1.32;
  const camera=c.kind==='camera', art=!mini&&!camera;
- const compactClimate=c.kind==='climate'&&t.w+t.h<=5;
  const style=c.kind+' '+(c.active?'on':'off')+(c.kind==='security'&&c.active?' alert':'')+
    (camera?'':forecast?' forecast':large?' expanded':mini?' mini':wide?' wide':tall?' tall':'');
  const label=`<span class="label">${icon(c.symbol)}<span class="text">${esc(c.title)}</span></span>`;
@@ -594,7 +604,7 @@ function face(c,t,i){
    inside=weatherForecast(c,t,large);
  }else if(mini&&c.kind!=='media_player'){
    inside=`<span class="compact-row"><span class="badge">${icon(c.symbol)}</span>${number}</span>`+
-       (compactClimate?'':`<span class="label text">${esc(c.title)}</span>`);
+       `<span class="label text">${esc(c.title)}</span>`;
  }else if(c.kind==='media_player'){
    const waves=c.active&&!mini&&!large?'<div class="wave">'+[5,10,7,9,5].map(h=>`<i style="height:${h}cqw"></i>`).join('')+'</div>':'';
    inside=(mini?'':label)+'<div class="song">'+cover.replaceAll('cm-cover','cm-cover-'+i)+'<div class="text"><b class="text">'+esc(c.value)+'</b><span class="text">'+esc(c.detail)+'</span></div>'+waves+'</div>';
@@ -607,7 +617,7 @@ function face(c,t,i){
    if(art&&c.kind==='light')picture=lamp.replaceAll('cm-shade','cm-shade-'+i).replaceAll('cm-beam','cm-beam-'+i);
    const artElement=picture?`<span class="art">${picture}</span>`:'';
    const headline=picture&&!wide&&!tall?`<span class="value text has-art">${esc(c.value)}</span>`:number;
-   inside=(wide&&c.kind==='climate'?'':label)+headline+detail+artElement;
+   inside=label+headline+detail+artElement;
    if(c.kind==='energy'&&t.w>=3&&t.h>=3)inside+=energyChart(c.hourly);
    if(c.kind==='climate'&&large)inside+='<div class="control-strip">'+(c.setpoint?'−':'')+'<span class="text">'+esc(c.mode)+'</span>'+(c.setpoint?'+':'')+'</div>';
    if(c.kind==='light'&&c.active&&c.level!==null&&!wide&&!tall)inside+=meter(c.level);
