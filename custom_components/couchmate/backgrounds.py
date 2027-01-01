@@ -85,7 +85,9 @@ class BackgroundConfigurationManager(Protocol):
     async def async_remove_background(self, area_id: str, *, expected_revision: int | None = None) -> None:
         """Remove background metadata for an area."""
 
-    async def async_set_home_background(self, metadata: Mapping[str, Any]) -> None:
+    async def async_set_home_background(
+        self, metadata: Mapping[str, Any], expected_revision: int | None = None
+    ) -> None:
         """Persist explicit whole-home background metadata."""
 
     async def async_remove_home_background(self) -> None:
@@ -255,6 +257,7 @@ class BackgroundManager:
         focal_y: float = 0.5,
         include_4k: bool = False,
         content_type: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         """Validate and store the whole-home background.
 
@@ -269,6 +272,7 @@ class BackgroundManager:
             focal_y=focal_y,
             include_4k=include_4k,
             content_type=content_type,
+            expected_revision=expected_revision,
         )
 
     async def _async_store_target(
@@ -311,7 +315,9 @@ class BackgroundManager:
 
             try:
                 if area_id is None:
-                    await self._configuration_manager.async_set_home_background(metadata)
+                    await self._configuration_manager.async_set_home_background(
+                        metadata, expected_revision=expected_revision
+                    )
                 else:
                     await self._configuration_manager.async_set_background(
                         area_id, metadata, expected_revision=expected_revision

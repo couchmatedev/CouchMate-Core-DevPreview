@@ -39,6 +39,7 @@ from .room_access import access_fields, client_areas
 from .room_entities import (
     _effective_client_entity_ids,
     allowed_entities,
+    area_icon_fields,
     entity_area,
     room_attributes,
     supports_light_color,
@@ -384,7 +385,7 @@ class CouchMateInfoView(HomeAssistantView):
         hass = request.app["hass"]
         return web.json_response({
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.25",
+            "version": "1.4.0-beta.26",
             "domain": DOMAIN,
             "filtered_entities_count": len(hass.data.get(DOMAIN, {}).get("entities", [])),
             "pairing": True,
@@ -542,7 +543,7 @@ class CouchMateClientInfoView(HomeAssistantView):
         return web.json_response({
             "client_id": client_id,
             "integration": "CouchMate Core Dev Preview",
-            "version": "1.4.0-beta.25",
+            "version": "1.4.0-beta.26",
             "status": "active",
             "entities_count": count,
         }, headers={"Cache-Control": "no-store"})
@@ -805,8 +806,9 @@ class CouchMateClientEntitiesView(HomeAssistantView):
                 continue
             area_id = entity.get("area_id")
             area_name = entity.get("area_name")
-            if area_id and area_name:
-                areas_by_id[area_id] = {"id": area_id, "name": area_name}
+            if area_id and area_name and area_id not in areas_by_id:
+                entry = ar.async_get(hass).async_get_area(area_id)
+                areas_by_id[area_id] = {"id": area_id, "name": area_name, **area_icon_fields(entry)}
 
         room_temperatures: dict[str, dict[str, Any]] = {}
         entities_by_id = {item["entity_id"]: item for item in entities}

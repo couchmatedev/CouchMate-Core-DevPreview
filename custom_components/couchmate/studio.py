@@ -58,9 +58,17 @@ DOCUMENT = r'''<!doctype html>
 #studio #roomBackground{object-fit:cover;filter:brightness(.5);pointer-events:none}
 #studio .plane{z-index:1}
 #studio .tv-header{height:14.5%;display:flex;align-items:center;gap:2cqw;padding:0 4cqw;font-size:max(9px,2.1cqw)}
-#studio .tv-header b{display:flex;align-items:center;min-width:0;margin-right:auto;gap:1cqw;font-weight:600;font-size:max(11px,2.66cqw)}
+#studio .tv-header b{display:flex;align-items:center;flex:1;min-width:0;gap:1cqw;font-weight:600;font-size:max(11px,2.66cqw)}
 #studio .tv-header b span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#studio #tvRoomIcon{display:flex;flex:none}
 #studio .tv-header .icon{color:#77e6d5}
+#studio .tv-time{display:flex;align-items:center;justify-content:flex-end;gap:2cqw;min-width:max-content}
+#studio #tvWeather{display:flex;align-items:center;flex:none;gap:.8cqw;white-space:nowrap;font-weight:600}
+#studio #tvWeather .icon{color:#ffdc89}
+#studio #tvWeather small{color:#e0e7f2;font-weight:450;font-size:.92em}
+@container(min-width:270px){#studio #tvWeather:not([hidden])+.tv-time{flex:1}}
+@container(max-width:539px){#studio #tvWeather small{display:none}}
+@container(max-width:269px){#studio #tvWeather{display:none}}
 #studio .tv-header time{white-space:nowrap;color:#e0e7f2;font-size:.92em}
 #studio .tv-header strong{font-weight:600;white-space:nowrap}
 #studio .unit,#studio #board button,#studio .drop{position:absolute;min-height:0;padding:0;border:0}
@@ -263,7 +271,11 @@ DOCUMENT = r'''<!doctype html>
       <path fill="#0d1e30" d="M0 325l74 30 95 14 46 18 134 16 127 23 126-9 204-36 154-61v220H0z"/>
     </svg>
     <img id="roomBackground" alt="" draggable="false" hidden>
-    <div class="tv-header"><b><i data-icon="living"></i><span id="tvRoom"></span></b><time id="today"></time><strong id="clock"></strong></div>
+    <div class="tv-header">
+     <b><i id="tvRoomIcon" hidden></i><span id="tvRoom"></span></b>
+     <span id="tvWeather" role="img" hidden></span>
+     <span class="tv-time"><time id="today"></time><strong id="clock"></strong></span>
+    </div>
     <div id="plane" class="plane"></div>
    </div>
    <div class="row below"><p class="notice" id="hint">Ziehe eine Karte an ihren Platz. An der türkisen Ecke änderst du die Größe.</p>
@@ -324,6 +336,21 @@ const profile=byID('profile'), room=byID('room'), source=byID('source'), save=by
 const endpoint='/api/couchmate/v2/admin/studio';
 const esc=value=>String(value??'').replace(/[<>"'&]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
 const paths={
+  entry:'<path d="M3 21h18M5 21V4a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v17M6 3l8 3v15M11 13v1"/>',
+  hall:'<path d="M3 3h18v18H3zM3 3l5 5h8l5-5M8 8v8h8V8M3 21l5-5m8 0 5 5M12 5h.01"/>',
+  dining:'<path d="M4 3v6a4 4 0 0 0 8 0V3M8 3v18M20 3q-5 3-5 11h5m0-11v18"/>',
+  kitchen:'<rect x="5" y="2" width="14" height="19" rx="2"/><path d="M5 10h14M9 6v1m0 6v3m-2 5v1m10-1v1"/>',
+  terrace:'<path d="M2 11Q12-4 22 11H2Zm6 0q4-14 8 0m-4 0v10m-5 0h10M3 14v4h5m-5 0v3m18-7v4h-5m5 0v3"/>',
+  bath:'<path d="M2 12h20m-19 0 1 4a4 4 0 0 0 4 3h8a4 4 0 0 0 4-3l1-4M7 19l-1 2m11-2 1 2M5 12V6a3 3 0 0 1 6 0M9 7h4"/>',
+  toilet:'<path d="M4 3h6v9H4zM4 12h17a7 7 0 0 1-7 6H8a6 6 0 0 1-4-6Zm5 6-1 3h8l-1-3M7 6h.01"/>',
+  garden:'<path d="M4 17C0 6 13 7 21 3c0 12-4 19-15 16M3 21l12-11"/>',
+  office:'<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4M8 21h8M3 14h18"/>',
+  bedroom:'<path d="M2 20V5m0 11h20v4m0-4v-5a3 3 0 0 0-3-3h-8v8"/><circle cx="6.5" cy="10" r="2"/>',
+  garage:'<path d="M2 21V8l10-5 10 5v13M6 21V10h12v11M6 14h12M6 18h12"/>',
+  laundry:'<rect x="4" y="2" width="16" height="20" rx="2"/><circle cx="12" cy="14" r="5"/><path d="M7 6h2m7 0h.1M7 14q2-2 5 0t5 0"/>',
+  children:'<path d="m3 8 9-5 9 5v9l-9 5-9-5Zm0 0 9 5 9-5m-9 5v9M7 5l9 5"/>',
+  basement:'<path d="M2 11 12 3l10 8M5 10v11h14V10M12 9v8m-3-3 3 3 3-3"/>',
+  stairs:'<path d="M2 20h5v-5h5v-5h5V5h5M3 11l7-7H4m6 0v6"/>',
   living:'<path d="M5 12V8a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v4M4 12a2 2 0 0 0-2 2v4h20v-4a2 2 0 0 0-2-2 2 2 0 0 0-2 2H6a2 2 0 0 0-2-2ZM5 18v2m14-2v2"/>',
   light:'<path d="M9 18h6M10 22h4M8.5 14.5A6 6 0 1 1 15.5 14.5c-1 .8-1.5 1.8-1.5 3h-4c0-1.2-.5-2.2-1.5-3Z"/>',
   plug:'<path d="M8 3v5m8-5v5M5 8h14v5a7 7 0 0 1-14 0V8ZM12 20v2"/>',
@@ -340,6 +367,10 @@ const paths={
   energy:'<path d="M14 2 4 14h7l-1 8 10-12h-7z"/>',
   media_player:'<path d="M10 18V5l10-2v13M10 9l10-2"/><ellipse cx="7" cy="18" rx="3" ry="2.5"/><ellipse cx="17" cy="16" rx="3" ry="2.5"/>',
   cloud:'<path d="M5 18a4 4 0 0 1-1-8 7 7 0 0 1 13-1 4.5 4.5 0 1 1 1 9Z"/>',
+  partlySun:'<path d="M8 11a5 5 0 1 1 9-2M12 1v2m6 2 2-2M6 5 4 3M5 10H2M7 21a4 4 0 0 1 0-8 6 6 0 0 1 11-1 4.5 4.5 0 1 1 0 9Z"/>',
+  partlyMoon:'<path d="M10 10a7 7 0 0 1 6-8 7 7 0 0 0 6 8 7 7 0 0 1-4 5M5 21a3 3 0 1 1 0-6 5 5 0 0 1 10-1 3.5 3.5 0 1 1 0 7Z"/>',
+  fog:'<path d="M4 10a3 3 0 0 1 2-4 6 6 0 0 1 11 0 4 4 0 0 1 4 4M3 13h18M5 17h15M3 21h14"/>',
+  hail:'<path d="M6 14a3 3 0 0 1-1-6 6 6 0 0 1 12-1 3.5 3.5 0 1 1 1 7ZM6 18h.1m5 3h.1m2-4h.1m5 2h.1"/>',
   rain:'<path d="M6 14a3 3 0 0 1-1-6 6 6 0 0 1 12-1 3.5 3.5 0 1 1 1 7ZM8 17l-2 4m7-4-2 4m7-4-2 4"/>',
   snow:'<path d="M12 2v20M3 7l18 10M3 17 21 7M9 4l3 3 3-3M9 20l3-3 3 3M5 11l2-2-1-3m12 12-1-3 2-2m-14 0 2 2-1 3M18 6l-1 3 2 2"/>',
   wind:'<path d="M3 9h11a3 3 0 1 0-3-3M3 13h16a2 2 0 1 0-2-2M3 17h10a2 2 0 1 1-2 2"/>',
@@ -361,6 +392,38 @@ function icon(kind){
   return `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${paths[kind]||paths.unknown}</svg>`;
 }
 root.querySelectorAll('[data-icon]').forEach(el=>el.insertAdjacentHTML('afterbegin',icon(el.dataset.icon)));
+// Only a local symbol key reaches the SVG renderer. HA values are plain text.
+const roomSymbols=[
+ ['entry','door door-open door-closed door-closed-lock door-sliding door-sliding-open doorbell doorbell-video home-import',/\b(eingang(sbereich)?|hauseingang|wohnungseingang|windfang|entree|haustue?r|diele|entry(way)?|entrance|foyer|front door)\b/],
+ ['hall','coat-rack hanger walk',/\b(flur|korridor|gang|hall(way)?|corridor)\b/],
+ ['stairs','stairs stairs-up stairs-down',/\b(treppe(nhaus)?|stairs|staircase|stairwell)\b/],
+ ['terrace','balcony table-picnic umbrella-beach patio-heater',/\b((dach)?terrasse|balkon|loggia|terrace|balcony|patio|roof deck)\b/],
+ ['dining','silverware silverware-fork-knife silverware-variant table-chair',/\b(ess(zimmer|bereich|platz|ecke)|dining( room| area)?)\b/],
+ ['kitchen','fridge fridge-top fridge-bottom stove chef-hat countertop',/\b((wohn)?kue?che|kitchen)\b/],
+ ['toilet','toilet human-male-female',/\b((gae?ste)?wc|toilet(te)?|restroom|powder room)\b/],
+ ['bath','shower shower-head bathtub',/\b((gae?ste)?bad(ezimmer)?|duschbad|dusche|bath(room)?|shower)\b/],
+ ['office','desk desk-lamp laptop desktop-mac monitor office-building',/\b(bue?ro|arbeitszimmer|office|homeoffice|study)\b/],
+ ['laundry','washing-machine tumble-dryer laundry',/\b(waschkue?che|waschraum|hauswirtschaft(sraum)?|hwr|laundry|utility)\b/],
+ ['children','baby baby-carriage teddy-bear cradle toy-brick',/\b(kinderzimmer|kinderstube|kinder|spielzimmer|kids|children|nursery|playroom)\b/],
+ ['bedroom','bed bed-double bed-single king-bed bunk-bed',/\b((eltern)?schlafzimmer|schlafen|gae?stezimmer|bedroom|guest room)\b/],
+ ['garage','garage garage-open garage-variant garage-open-variant car carport',/\b((doppel)?garage|carport)\b/],
+ ['garden','flower tree sprout leaf shovel grass flower-tulip',/\b((vor)?garten|garden|yard|backyard)\b/],
+ ['basement','home-floor-b1 home-floor-b2 home-floor-negative-1',/\b(keller(raum)?|abstellraum|storage|basement|cellar)\b/],
+ ['living','sofa sofa-single armchair',/\b(wohnzimmer|wohnbereich|wohnstube|stube|livingroom|living room|living area|lounge)\b/],
+ ['preview','television television-classic']
+];
+const roomByMDI=new Map(roomSymbols.flatMap(([kind,aliases])=>aliases.split(' ').map(key=>['mdi:'+key,kind])));
+function showRoomHeader(room){
+ const name=String(room?.name??'');
+ const words=name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z]+/g,' ');
+ const explicit=typeof room?.icon==='string'&&roomByMDI.get(room.icon.replace(/-outline$/,''));
+ const kind=explicit||roomSymbols.find(([, ,pattern])=>pattern?.test(words))?.[0];
+ const badge=byID('tvRoomIcon');
+ badge.hidden=!kind;
+ badge.dataset.icon=kind||'';
+ badge.innerHTML=kind?icon(kind):'';
+ byID('tvRoom').textContent=name;
+}
 const cover=`<svg viewBox="0 0 76 76" aria-hidden="true">
           <defs><linearGradient id="cm-cover" x2=".36" y2="1"><stop stop-color="#453764"/><stop offset=".55" stop-color="#e3787a"/><stop offset="1" stop-color="#ffa371"/></linearGradient></defs>
           <path fill="url(#cm-cover)" d="M0 0h76v76H0z"/>
@@ -441,15 +504,27 @@ function device(e){
  }
  return result;
 }
+const weatherLabels={'clear-night':'Klare Nacht',sunny:'Sonnig',cloudy:'Bewölkt',partlycloudy:'Leicht bewölkt',fog:'Nebel',rainy:'Regen',
+ pouring:'Starkregen',snowy:'Schnee','snowy-rainy':'Schneeregen',lightning:'Gewitter','lightning-rainy':'Gewitter mit Regen',
+ windy:'Windig','windy-variant':'Windig und wolkig',hail:'Hagel',exceptional:'Unwetter'};
+function showHeaderWeather(card){
+ const badge=byID('tvWeather'),state=data?.weather?.state,temp=data?.weather?.attributes?.temperature;
+ badge.hidden=true;badge.replaceChildren();badge.removeAttribute('aria-label');
+ if(!card?.detail||!Object.hasOwn(weatherLabels,state)||
+    !(typeof temp==='number'||(typeof temp==='string'&&temp.trim())))return;
+ const symbol=state==='partlycloudy'?(card.moon?'partlyMoon':'partlySun'):
+   state==='fog'||state==='hail'?state:card.symbol;
+ badge.innerHTML=icon(symbol)+esc(card.value)+'<small>'+esc(card.detail)+'</small>';
+ badge.setAttribute('aria-label','Wetter, '+card.value+', '+card.detail);
+ badge.hidden=false;
+}
 function sources(data,currentRoom){
  const items=new Map();
  function add(item){items.set(item.id,{name:item.title,...item});}
  const weather=data.weather, energy=data.energy_dashboard, security=data.security_dashboard;
  if(usable(weather)){
    const t=numeric(weather.attributes?.temperature);
-   const detail=({'clear-night':'Klare Nacht',sunny:'Sonnig',cloudy:'Bewölkt',partlycloudy:'Leicht bewölkt',fog:'Nebel',rainy:'Regen',
-     pouring:'Starkregen',snowy:'Schnee','snowy-rainy':'Schneeregen',lightning:'Gewitter','lightning-rainy':'Gewitter mit Regen',
-     windy:'Windig','windy-variant':'Windig und wolkig',hail:'Hagel',exceptional:'Unwetter'})[weather.state]||weather.state;
+   const detail=weatherLabels[weather.state]||weather.state;
    const symbol=({'clear-night':'moon',sunny:'sun',rainy:'rain',pouring:'rain',snowy:'snow','snowy-rainy':'snow',
      lightning:'energy','lightning-rainy':'energy',windy:'wind','windy-variant':'wind'})[weather.state]||'cloud';
    add({id:'@weather',kind:'weather',title:'Wetter',value:t===null?detail:fmt(t,0)+'°',detail:t===null?'':detail,
@@ -627,18 +702,20 @@ function options(select,pairs,value){
 function pickRoom(id){
  clearBackground();clearCameras();drag=null;swapping=false;picker.close();
  area=data.rooms.find(r=>r.id===id)||data.rooms[0];
+ showRoomHeader(area);
  byID('workspace').hidden=!area;
  byID('empty').hidden=!!area;
  room.disabled=!area;byID('preview').disabled=!area;
  if(!area){
+   showHeaderWeather(null);
    draft=null;items=new Map();plane.replaceChildren();
    byID('empty').textContent='Für dieses Profil sind keine Räume freigegeben. Prüfe die Auswahl unter Geräte & Funktionen und die Freigaben unter Apple TVs & Design.';
    byID('undo').disabled=byID('redo').disabled=true;
    return;
  }
  room.value=area.id;
- byID('tvRoom').textContent=area.name;
  items=sources(data,area);
+ showHeaderWeather(items.get('@weather'));
  if(!drafts.has(area.id)){
    const saved=Object.hasOwn(data.layouts,area.id)?data.layouts[area.id]:null;
    const tiles=saved?clone(saved.tiles):starter(items);
@@ -979,6 +1056,7 @@ function lock(value){
 function accessError(error){
  if(error.message!=='AUTH')return false;
  clearBackground();clearCameras();plane.replaceChildren();drafts.clear();draft=null;items=null;data=null;
+ showHeaderWeather(null);
  root.hidden=true;
  const notice=byID('coreLoad');notice.hidden=false;
  notice.querySelector('h2').textContent='Administratorzugriff erforderlich';
@@ -993,6 +1071,7 @@ async function reload(pid){
    profile.value=data.profile_id;return;
  }
  const previous=data.profile_id;lock(true);clearBackground();
+ showHeaderWeather(null);
  try{
    const response=await api(endpoint+'?'+new URLSearchParams({profile_id:pid}),{cache:'no-store'});
    const next=await response.json();
@@ -1000,7 +1079,7 @@ async function reload(pid){
    apply(next,room.value);
  }catch(e){
    if(accessError(e))return;
-   profile.value=previous;loadBackground();
+   profile.value=previous;loadBackground();showHeaderWeather(items.get('@weather'));
    const text='Profil konnte nicht geladen werden. Die bisherige Auswahl bleibt erhalten.';
    if(area)message(text,'error');else byID('empty').textContent=text;
  }finally{lock(false);}

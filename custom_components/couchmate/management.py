@@ -92,6 +92,23 @@ HTML = r'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name
 @media(max-width:900px){.client{grid-template-columns:minmax(0,1fr)}.client-actions{justify-content:flex-start}}
 @media(max-width:1000px){.user-row{grid-template-columns:minmax(0,1fr) auto;gap:10px}.user-access{grid-column:1/-1}.user-actions{grid-area:1/2}}
 @media(max-width:620px){.user-row{grid-template-columns:minmax(0,1fr)}.user-actions{grid-area:auto;justify-content:flex-start}.user-actions .button{flex:auto}#roomAccessEditor header,#roomAccessEditor footer{padding:12px 14px}.access-body{padding:0 14px 12px}#roomAccessEditor footer{gap:8px}#roomAccessEditor footer .button{padding:12px}}
+#presetDialog{width:min(660px,94vw);max-height:92dvh;background:var(--surface);color:inherit;
+ border:1px solid var(--line);border-radius:24px;padding:clamp(14px,4vw,25px);overflow:auto}
+#presetDialog::backdrop{background:#000a;backdrop-filter:blur(5px)}
+#presetDialog h2{margin:6px 0;font-size:23px;overflow-wrap:anywhere}
+#presetDialog .sub{font-size:15px}
+#presetGrid{margin:18px 0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+#presetGrid button{min-width:0;padding:0 0 9px;border-radius:14px;background:#101719;color:inherit;
+ border:2px solid transparent;overflow:hidden;font:inherit;font-weight:650;font-size:15px;cursor:pointer}
+#presetGrid img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;margin-bottom:8px;background:var(--surface2)}
+#presetGrid button[aria-pressed=true]{border-color:var(--accent);color:var(--accent);background:#17312d}
+#presetGrid button:focus-visible{outline:2px solid white;outline-offset:2px}
+#presetGrid button:disabled{opacity:.5;cursor:default}
+#presetDialog footer{display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+#presetWarning{font-size:15px;color:var(--warning);margin-bottom:16px}
+#presetWarning:empty{display:none}
+@media(max-width:540px){#presetGrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+ #presetDialog footer .button{flex:auto;font-size:15px;padding:13px 10px}}
 </style><!--CORE_PAGE_STYLES--></head><body><main class="wrap"><!--CORE_PAGE_HEADER-->
 <section class="section"><div class="privacy"><div>⌂</div><div><strong>Lokal gespeichert</strong>Profile und bearbeitete Raumbilder werden ausschließlich im CouchMate Core Dev Preview gespeichert. Originalbilder werden nicht aufbewahrt oder an einen Cloud-Dienst übertragen.</div></div></section>
 <section class="section" aria-labelledby="pairingTitle"><div class="section-head"><div><div class="pairing-heading"><h2 id="pairingTitle">Offene Kopplungsanfragen</h2><span id="pairingCount" class="count-badge hidden" aria-live="polite">0</span></div><div class="sub">Neue Apple TVs und Companion Apps kannst du hier direkt zulassen oder ablehnen.</div></div><div><button id="refreshPairings" class="button secondary" type="button">Aktualisieren</button><div id="pairingMeta" class="pairing-meta" aria-live="polite"></div></div></div><div id="pairingPanel" class="panel"><div class="pairing-empty"><div><div class="pairing-empty-icon" aria-hidden="true">⌛</div><strong>Kopplungsanfragen werden geladen</strong><span>Einen Moment bitte.</span></div></div></div></section>
@@ -105,7 +122,7 @@ HTML = r'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name
 <div class="sub">Mit „Raumrechte verwalten“ darf ein vertrauenswürdiges iPhone Räume und Geräte zuordnen. Nutzerprofile und Profile mit Kamerabeschränkungen verwaltest du nur hier im Core.</div>
 <p class="sub" id="configuratorNotice"><strong>Konfigurator</strong> erlaubt einem Companion, alle Geräte und Funktionen einschließlich neuer Kameras für CouchMate freizugeben. Änderungen betreffen alle Profile. Individuelle Einschränkungen gelten weiter. Ein Profilwechsel oder eine Einschränkung entzieht dieses Recht.</p>
 </div></div><div id="clientPanel" class="panel"></div></section>
-<section class="section"><div class="section-head"><div><h2>Hintergründe</h2><div class="sub">JPEG oder PNG ab 1280 × 720. Der Core entfernt Metadaten und speichert nur 16:9-Versionen.</div></div></div><article class="panel home-background" aria-labelledby="homeBackgroundTitle"><div id="homeBackgroundPreview" class="preview home-preview generated" role="img" aria-label="Vorschau des gemeinsamen Zuhause-Hintergrunds"><span>Generierter CouchMate-Hintergrund</span></div><div class="home-content"><div class="eyebrow">Ganzes Zuhause</div><h3 id="homeBackgroundTitle">Gemeinsamer Hintergrund</h3><div id="homeBackgroundStatus" class="sub">Wird geladen …</div><div class="actions"><input class="file" id="homeBackgroundFile" type="file" accept="image/jpeg,image/png" aria-label="Gemeinsamen Zuhause-Hintergrund auswählen"><label id="homeBackgroundLabel" class="button secondary" for="homeBackgroundFile">Bild auswählen</label><button id="removeHomeBackground" class="button danger" type="button" disabled>Zuhause-Hintergrund entfernen</button></div><div class="home-note">Dieser Hintergrund wird automatisch in allen Räumen ohne eigenes Raumbild verwendet. Eigene Raumbilder bleiben beim Ersetzen oder Entfernen unverändert.</div></div></article><div class="room-head"><div><h3>Raumhintergründe</h3><div class="sub">Ein eigenes Raumbild überschreibt den gemeinsamen Hintergrund nur in diesem Raum.</div></div></div><div id="backgroundGrid" class="grid"></div></section></main><div id="toast" class="toast hidden" role="status" aria-live="polite"></div><dialog id="roomAccessEditor" aria-labelledby="accessTitle">
+<section class="section"><div class="section-head"><div><h2>Hintergründe</h2><div class="sub">Wähle ein Motiv oder lade ein eigenes Foto hoch. JPEG und PNG ab 1280 × 720 Pixeln werden ohne Metadaten im Format 16:9 gespeichert.</div></div></div><article class="panel home-background" aria-labelledby="homeBackgroundTitle"><div id="homeBackgroundPreview" class="preview home-preview generated" role="img" aria-label="Vorschau des gemeinsamen Zuhause-Hintergrunds"><span>Generierter CouchMate-Hintergrund</span></div><div class="home-content"><div class="eyebrow">Ganzes Zuhause</div><h3 id="homeBackgroundTitle">Gemeinsamer Hintergrund</h3><div id="homeBackgroundStatus" class="sub">Wird geladen …</div><div class="actions"><button class="button" type="button" id="homePreset" disabled>Motiv wählen</button><input class="file" id="homeBackgroundFile" type="file" accept="image/jpeg,image/png" aria-label="Gemeinsamen Zuhause-Hintergrund auswählen"><label id="homeBackgroundLabel" class="button secondary" for="homeBackgroundFile">Bild auswählen</label><button id="removeHomeBackground" class="button danger" type="button" disabled>Hintergrund entfernen</button></div><div class="home-note">Dieser Hintergrund wird automatisch in allen Räumen ohne eigenes Raumbild verwendet. Eigene Raumbilder bleiben beim Ersetzen oder Entfernen unverändert.</div></div></article><div class="room-head"><div><h3>Raumhintergründe</h3><div class="sub">Ein eigenes Raumbild überschreibt den gemeinsamen Hintergrund nur in diesem Raum.</div></div></div><div id="backgroundGrid" class="grid"></div></section></main><div id="toast" class="toast hidden" role="status" aria-live="polite"></div><dialog id="roomAccessEditor" aria-labelledby="accessTitle">
 <form id="accessForm">
 <header><div class="eyebrow">Freigaben</div><h2 id="accessTitle" tabindex="-1" autofocus></h2><div class="sub" id="accessTargets"></div></header>
 <div class="access-body">
@@ -134,6 +151,17 @@ HTML = r'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name
 </div>
 <footer><div id="accessError" role="alert"></div><button class="button secondary" type="button" id="accessCancel">Abbrechen</button><button class="button" type="submit" id="accessSave">Speichern</button></footer>
 </form>
+</dialog>
+<dialog id="presetDialog" aria-labelledby="presetTitle" aria-describedby="presetScope presetWarning">
+ <div class="eyebrow">Hintergrund wählen</div>
+ <h2 id="presetTitle"></h2>
+ <div id="presetScope" class="sub"></div>
+ <div id="presetGrid"></div>
+ <div id="presetWarning" role="status"></div>
+ <footer>
+  <button type="button" class="button secondary" id="presetCancel">Abbrechen</button>
+  <button type="button" class="button" id="presetApply" disabled>Übernehmen</button>
+ </footer>
 </dialog><script>
 let state=null,renderGeneration=0,pairingRequests=[],pairingLastUpdated=null,pairingTimer=null,pairingCountdownTimer=null,pairingLoading=false,pairingAuthDenied=false,pairingRendered=false;const objectURLs=new Map(),previewBlobs=new Map();
 const auth=()=>{try{const t=JSON.parse(localStorage.getItem('hassTokens')||'{}');return t.access_token?{'Authorization':'Bearer '+t.access_token}:{} }catch(_){return {}}};
@@ -343,6 +371,75 @@ function profileOptions(selected){
   const locked=lockedProfile(p);
   return `<option value="${esc(p.id)}" ${p.id===selected?'selected':''} ${locked?'disabled':''}>${esc(profileLabel(p))}${locked?' · Gesperrt':''}</option>`;
  }).join('');
+}
+const presetBase='/api/couchmate/v2/admin/background-presets/';
+async function presetPreview(button,key){
+ const image=button.querySelector('img');
+ try{
+  const blob=await previewBlob(presetBase+key);
+  if(!button.isConnected)return;
+  if(blob.type!=='image/jpeg')throw Error();
+  image.src=URL.createObjectURL(blob);
+  await image.decode();
+  button.disabled=false;
+ }catch(_){
+  previewBlobs.delete(presetBase+key);
+  image.alt='Nicht verfügbar';
+ }
+}
+presetDialog.onclose=()=>{
+ for(const img of presetGrid.querySelectorAll('img[src]'))URL.revokeObjectURL(img.src);
+ presetGrid.replaceChildren();
+};
+presetDialog.oncancel=e=>{if(presetDialog.ariaBusy==='true')e.preventDefault()};
+presetCancel.onclick=()=>presetDialog.close();
+homePreset.onclick=()=>openPresets(null);
+function openPresets(areaID){
+ const area=state.areas.find(a=>a.id===areaID&&!a.deleted);
+ if(areaID!==null&&!area)return;
+ const revision=state.revision,replace=area?backgroundSource(area)==='area':!!state.home_background;
+ presetTitle.textContent=area?area.name:'Ganzes Zuhause';
+ presetScope.textContent=area?'Das Motiv gilt nur für diesen Raum.':'Alle Räume ohne eigenes Bild übernehmen das Motiv. Eigene Raumbilder bleiben erhalten.';
+ presetWarning.textContent=replace?'Das bisherige Bild wird beim Ersetzen gelöscht.':'';
+ presetApply.textContent=replace?'Bild ersetzen':'Übernehmen';
+ presetApply.disabled=true;
+ let selected;
+ for(const [key,name] of Object.entries(state.background_presets)){
+  if(!/^[a-z]+$/.test(key))continue;
+  const button=document.createElement('button'),img=new Image();
+  button.type='button';button.disabled=true;img.alt='';
+  button.setAttribute('aria-pressed','false');
+  button.append(img,name);
+  button.onclick=()=>{
+   if(presetDialog.ariaBusy==='true')return;
+   presetGrid.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed','false');
+   button.setAttribute('aria-pressed','true');selected=key;presetApply.disabled=false;
+  };
+  presetGrid.append(button);presetPreview(button,key);
+ }
+ presetApply.onclick=async()=>{
+  if(!selected||presetApply.disabled)return;
+  presetApply.disabled=presetCancel.disabled=true;presetDialog.ariaBusy='true';
+  const name=state.background_presets[selected];
+  presetWarning.textContent='„'+name+'“ wird gespeichert …';
+  try{
+   const reply=await api(presetBase+selected,{method:'PUT',mode:'same-origin',redirect:'error',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({area_id:areaID,expected_revision:revision})});
+   if(reply.success!==true)throw Error('Keine Bestätigung vom Core.');
+   presetDialog.close();
+   try{await reload();notify('ok','Hintergrund gespeichert',presetTitle.textContent+' · '+name)}
+   catch(_){notify('','Motiv gespeichert','Lade die Seite für die neue Vorschau erneut.')}
+  }catch(error){
+   if(error.status===409){
+    presetDialog.close();notify('error','Auswahl hat sich geändert','Bitte prüfe den aktuellen Hintergrund und wähle das Motiv erneut.');
+    await reload().catch(()=>notify('error','Stand nicht verfügbar','Lade die Seite neu.'));
+   }else{
+    presetWarning.textContent='Motiv konnte nicht gespeichert werden. '+error.message;
+    presetApply.disabled=false;
+   }
+  }finally{presetCancel.disabled=false;presetDialog.ariaBusy='false'}
+ };
+ presetDialog.showModal();
 }
 function backgroundSource(area){return ['area','home','generated'].includes(area.background_source)?area.background_source:'generated'}
 function sourceLabel(source){return source==='area'?'Eigenes Raumbild':source==='home'?'Zuhause-Hintergrund':'Generierter Hintergrund'}
@@ -554,9 +651,16 @@ clientPanel.innerHTML=state.clients.length?state.clients.map(c=>{const kind=clie
 clientPanel.querySelectorAll('[data-grant]').forEach(b=>b.onclick=()=>toggleGrant(b, false));
 clientPanel.querySelectorAll('[data-configurator-grant]').forEach(b=>b.onclick=()=>toggleGrant(b, true));
 clientPanel.querySelectorAll('[data-client-profile]').forEach(s=>s.onchange=()=>assignProfile(s.dataset.clientProfile,s.value));clientPanel.querySelectorAll('[data-client-rename]').forEach(b=>b.onclick=()=>renameClient(b.dataset.clientRename));clientPanel.querySelectorAll('[data-client-delete]').forEach(b=>b.onclick=()=>deleteClient(b.dataset.clientDelete));
-const home=state.home_background||null,homeRevision=home?.revision!=null?` · Revision ${home.revision}`:'';homeBackgroundStatus.textContent=home?`Aktiv für alle Räume ohne eigenes Bild${homeRevision}`:'Kein eigenes Bild · CouchMate verwendet den generierten Hintergrund.';homeBackgroundLabel.textContent=home?'Bild ersetzen':'Bild auswählen';removeHomeBackground.disabled=!home;homeBackgroundPreview.classList.toggle('generated',!home);homeBackgroundPreview.innerHTML=`<span>${home?'Vorschau wird geladen …':'Generierter CouchMate-Hintergrund'}</span>`;
+const home=state.home_background||null;
+homePreset.disabled=!state.background_presets;
+homeBackgroundStatus.textContent=home?'Aktiv für alle Räume ohne eigenes Bild.':'Kein eigenes Bild gespeichert.';
+homeBackgroundLabel.textContent=home?'Foto ersetzen':'Foto hochladen';
+removeHomeBackground.disabled=!home;
+homeBackgroundPreview.classList.toggle('generated',!home);
+homeBackgroundPreview.innerHTML=`<span>${home?'Vorschau wird geladen …':'Generierter CouchMate-Hintergrund'}</span>`;
 if(home)loadPreview(home,'homeBackgroundPreview','global','Zuhause-Hintergrund');
-backgroundGrid.innerHTML=state.areas.map(a=>{const source=backgroundSource(a),hasOverride=source==='area',revision=a.background?.revision;const detail=source==='area'?`Nur für diesen Raum${revision?' · Revision '+esc(revision):''}`:source==='home'?`Vom Zuhause-Hintergrund übernommen${revision?' · Revision '+esc(revision):''}`:'Kein eigenes Bild gespeichert';return `<article class="card"><div class="preview ${source==='generated'?'generated':''}" id="preview-${esc(a.id)}" role="img" aria-label="Hintergrundvorschau für ${esc(a.name)}"><span>${a.background?'Vorschau wird geladen …':'Generierter CouchMate-Hintergrund'}</span></div><div class="card-body"><div class="card-top"><div><h3>${esc(a.name)}</h3><span class="badge ${source}">${sourceLabel(source)}</span></div></div><div class="sub" style="margin-top:11px">${detail}</div><div class="actions"><input class="file" id="file-${esc(a.id)}" data-file="${esc(a.id)}" type="file" accept="image/jpeg,image/png" aria-label="Eigenes Hintergrundbild für ${esc(a.name)} auswählen"><label class="button secondary" for="file-${esc(a.id)}">${hasOverride?'Bild ersetzen':'Eigenes Bild wählen'}</label><button class="button danger" type="button" data-remove-bg="${esc(a.id)}" ${hasOverride?'':'disabled'} title="${hasOverride?'Eigenes Raumbild entfernen und den verfügbaren Hintergrund übernehmen':'Für diesen Raum ist kein eigenes Bild gespeichert'}">Raumbild entfernen</button></div></div></article>`}).join('');
+backgroundGrid.innerHTML=state.areas.map(a=>{const source=backgroundSource(a),hasOverride=source==='area';const detail=source==='area'?`Nur für diesen Raum`:source==='home'?`Vom Zuhause-Hintergrund übernommen`:'Kein eigenes Bild gespeichert';return `<article class="card"><div class="preview ${source==='generated'?'generated':''}" id="preview-${esc(a.id)}" role="img" aria-label="Hintergrundvorschau für ${esc(a.name)}"><span>${a.background?'Vorschau wird geladen …':'Generierter CouchMate-Hintergrund'}</span></div><div class="card-body"><div class="card-top"><div><h3>${esc(a.name)}</h3><span class="badge ${source}">${sourceLabel(source)}</span></div></div><div class="sub" style="margin-top:11px">${detail}</div><div class="actions">${a.deleted||!state.background_presets?'':`<button class="button" type="button" data-preset-room="${esc(a.id)}">Motiv wählen</button>`}<input class="file" id="file-${esc(a.id)}" data-file="${esc(a.id)}" type="file" accept="image/jpeg,image/png" aria-label="Eigenes Hintergrundbild für ${esc(a.name)} auswählen"><label class="button secondary" for="file-${esc(a.id)}">${hasOverride?'Foto ersetzen':'Foto hochladen'}</label><button class="button danger" type="button" data-remove-bg="${esc(a.id)}" ${hasOverride?'':'disabled'} title="${hasOverride?'Eigenes Raumbild entfernen und den verfügbaren Hintergrund übernehmen':'Für diesen Raum ist kein eigenes Bild gespeichert'}">Raumbild entfernen</button></div></div></article>`}).join('');
+backgroundGrid.querySelectorAll('[data-preset-room]').forEach(button=>button.onclick=()=>openPresets(button.dataset.presetRoom));
 backgroundGrid.querySelectorAll('[data-file]').forEach(input=>input.onchange=()=>uploadBackground(input.dataset.file,input.files?.[0]));backgroundGrid.querySelectorAll('[data-remove-bg]').forEach(button=>button.onclick=()=>removeBackground(button.dataset.removeBg));for(const area of state.areas){if(area.background){const descriptor=backgroundSource(area)==='home'&&state.home_background?state.home_background:area.background;loadPreview(descriptor,'preview-'+area.id,'area:'+area.id,area.name)}}
 }
 profileForm.onsubmit=async event=>{event.preventDefault();const name=profileName.value.trim();if(!name)return;try{await api('/api/couchmate/v2/admin/profiles',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,copy_from_profile_id:copyProfile.value||null,expected_revision:state.revision})});profileName.value='';await reload();notify('ok','Profil erstellt',name)}catch(error){notify('error','Profil konnte nicht erstellt werden',error.message)}};
@@ -601,7 +705,7 @@ async function uploadHomeBackground(file){if(!file)return;try{notify('','Zuhause
 async function removeGlobalBackground(){if(!state.home_background||!confirm('Gemeinsamen Zuhause-Hintergrund entfernen? Eigene Raumbilder bleiben erhalten; alle anderen Räume wechseln zum generierten CouchMate-Hintergrund.'))return;try{await api('/api/couchmate/v2/admin/home-background',{method:'DELETE'});await reload();notify('ok','Zuhause-Hintergrund entfernt','Räume ohne eigenes Bild verwenden jetzt den generierten CouchMate-Hintergrund.')}catch(error){notify('error','Zuhause-Hintergrund konnte nicht entfernt werden',error.message)}}
 async function uploadBackground(areaID,file){if(!file)return;try{notify('','Bild wird vorbereitet','Das Original bleibt unverändert.');const blob=await processedJPEG(file);await api('/api/couchmate/v2/admin/backgrounds/'+encodeURIComponent(areaID),{method:'PUT',headers:{'Content-Type':'image/jpeg'},body:blob});await reload();notify('ok','Raumbild gespeichert','Der Core hat ausschließlich bereinigte 16:9-Versionen gespeichert.')}catch(error){notify('error','Raumbild konnte nicht gespeichert werden',error.message)}finally{const input=document.getElementById('file-'+areaID);if(input)input.value=''}}
 async function removeBackground(areaID){const area=state.areas.find(item=>item.id===areaID);if(!area||backgroundSource(area)!=='area')return;const fallback=state.home_background?'den gemeinsamen Zuhause-Hintergrund':'den generierten CouchMate-Hintergrund';if(!confirm(`Eigenes Raumbild für „${area.name}“ entfernen? Danach verwendet der Raum ${fallback}.`))return;try{await api('/api/couchmate/v2/admin/backgrounds/'+encodeURIComponent(areaID),{method:'DELETE'});await reload();notify('ok','Eigenes Raumbild entfernt',`${area.name} verwendet jetzt ${fallback}.`)}catch(error){notify('error','Raumbild konnte nicht entfernt werden',error.message)}}
-async function previewBlob(url){if(!previewBlobs.has(url))previewBlobs.set(url,(async()=>{const response=await fetch(url,{headers:auth()});if(response.status===401||response.status===403)throw new Error('AUTH');if(!response.ok)throw new Error(`HTTP ${response.status}`);return response.blob()})());return previewBlobs.get(url)}
+async function previewBlob(url){if(!previewBlobs.has(url))previewBlobs.set(url,(async()=>{const response=await fetch(url,{headers:auth(),mode:'same-origin',redirect:'error'});if(response.status===401||response.status===403)throw new Error('AUTH');if(!response.ok)throw new Error(`HTTP ${response.status}`);return response.blob()})());return previewBlobs.get(url)}
 async function loadPreview(background,previewID,cacheKey,label){const generation=renderGeneration,preview=document.getElementById(previewID),url=background?.admin_preview_url;if(!preview||!url)return;try{const blob=await previewBlob(url);if(generation!==renderGeneration)return;const previous=objectURLs.get(cacheKey);if(previous)URL.revokeObjectURL(previous);const objectURL=URL.createObjectURL(blob);objectURLs.set(cacheKey,objectURL);preview.classList.remove('generated');preview.innerHTML=`<img alt="" aria-hidden="true" src="${objectURL}">`}catch(_){if(generation!==renderGeneration)return;preview.innerHTML=`<span>Vorschau für ${esc(label)} nicht verfügbar</span>`}}
 homeBackgroundFile.onchange=()=>uploadHomeBackground(homeBackgroundFile.files?.[0]);removeHomeBackground.onclick=removeGlobalBackground;refreshPairings.onclick=()=>loadPairingRequests({manual:true});document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(pairingTimer);pairingTimer=null}else loadPairingRequests()});window.addEventListener('online',()=>{updatePairingMeta();loadPairingRequests()});window.addEventListener('offline',()=>{clearTimeout(pairingTimer);pairingTimer=null;updatePairingMeta()});window.addEventListener('beforeunload',()=>{clearTimeout(pairingTimer);clearInterval(pairingCountdownTimer);clearObjectURLs()});pairingCountdownTimer=setInterval(updatePairingCountdowns,1000);
 /*CORE_PAGE_LOAD*/

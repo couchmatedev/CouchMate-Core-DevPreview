@@ -5,6 +5,7 @@ from copy import deepcopy
 import hashlib
 import json
 import logging
+from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import quote
@@ -32,6 +33,11 @@ from .room_access import access_fields, client_areas
 from .room_layout import RoomLayout, has_studio
 
 _VARIANTS = {VARIANT_THUMBNAIL, VARIANT_1080P, VARIANT_2160P}
+_PRESET_DIR = Path(__file__).with_name("presets")
+_BACKGROUND_PRESETS = {
+    "classic": "Klassisch", "mountains": "Abendberge", "amber": "Bernstein",
+    "coast": "Mondküste", "linen": "Leinen", "forest": "Tannenwald",
+}
 _REVISION_RE = re.compile(r"^[a-f0-9]{64}$")
 _PAIRING_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 _CLIENT_REPRESENTATION_VERSION = 4
@@ -957,6 +963,7 @@ async def _admin_snapshot(hass) -> dict[str, Any]:
     return {
         "schema_version": document["schema_version"],
         "revision": document["revision"],
+        "background_presets": _BACKGROUND_PRESETS,
         "home_background": _public_background(
             None, background_manager.home_background(), admin=True
         ),
@@ -1138,7 +1145,7 @@ class V2AdminStudioView(HomeAssistantView):
         if (error := _require_admin(request)) is not None:
             return error
         from .energy_dashboard import async_energy_dashboard_payload
-        from .room_entities import room_attributes
+        from .room_entities import area_icon_fields, room_attributes
 
         hass = request.app["hass"]
         manager = _configuration(hass)
@@ -1164,7 +1171,7 @@ class V2AdminStudioView(HomeAssistantView):
             rooms = {}
             for area in sorted(scope.studio_areas):
                 if (entry := registry.async_get_area(area)) is not None:
-                    rooms[area] = {"id": area, "name": entry.name, "entities": []}
+                    rooms[area] = {"id": area, "name": entry.name, **area_icon_fields(entry), "entities": []}
                     if area in background_areas:
                         metadata = _backgrounds(hass).effective_background_for_area(area)
                         background = _public_background(area, metadata, admin=True)
@@ -1466,6 +1473,57 @@ class V2AdminClientView(HomeAssistantView):
             return _operation_error(err)
 
 
+class V2AdminBackgroundPresetView(HomeAssistantView):
+    """Preview bundled thumbnails and apply a local original to one explicit target."""
+
+    url = "/api/couchmate/v2/admin/background-presets/{preset_id}"
+    name = "api:couchmate:v2:admin:background_preset"
+    requires_auth = True
+
+    async def get(self, request, preset_id: str):
+        if (error := _require_admin(request)) is not None:
+            return error
+        if preset_id not in _BACKGROUND_PRESETS:
+            return _error("not_found", 404)
+        return web.FileResponse(_PRESET_DIR / f"cm-wallpaper-{preset_id}-thumb.jpg", headers={
+            "Content-Type": "image/jpeg", "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-cache", "Vary": "Authorization",
+        })
+
+    async def put(self, request, preset_id: str):
+        if (error := _require_admin(request)) is not None:
+            return error
+        if preset_id not in _BACKGROUND_PRESETS:
+            return _error("not_found", 404)
+        hass = request.app["hass"]
+        try:
+            body = await _json_body(request)
+            if set(body) != {"area_id", "expected_revision"}:
+                return _error("invalid_target", 400)
+            area = body["area_id"]
+            if area is not None and (not isinstance(area, str) or not area):
+                return _error("invalid_target", 400)
+            manager = _configuration(hass)
+            revision = _expected_revision(manager, body)
+            original = _PRESET_DIR / f"cm-wallpaper-{preset_id}.jpg"
+            payload = await hass.async_add_executor_job(original.read_bytes)
+            if manager is not _configuration(hass) or _require_admin(request) is not None:
+                return _error("access_changed", 403)
+            backgrounds = _backgrounds(hass)
+            options = {"include_4k": True, "content_type": "image/jpeg", "expected_revision": revision}
+            if area is None:
+                await backgrounds.async_store_home_background(payload, **options)
+            elif ar.async_get(hass).async_get_area(area) is not None:
+                await backgrounds.async_store_background(area, payload, **options)
+            else:
+                return _error("not_found", 404)
+            return _no_store(web.json_response({"success": True}))
+        except FileNotFoundError:
+            return _error("preset_unavailable", 404)
+        except Exception as err:
+            return _operation_error(err)
+
+
 class V2AdminHomeBackgroundView(HomeAssistantView):
     """Manage the private background inherited by rooms without an override."""
 
@@ -1574,6 +1632,7 @@ async def async_setup_configuration_api(hass) -> None:
         V2AdminProfileView(),
         V2AdminClientView(),
         V2AdminClientProfileView(),
+        V2AdminBackgroundPresetView(),
         V2AdminHomeBackgroundView(),
         V2AdminBackgroundView(),
     ):

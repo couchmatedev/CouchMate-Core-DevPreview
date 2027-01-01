@@ -18,6 +18,14 @@ from .security_dashboard import configured_security_dashboard, valid_security_en
 from .washdata import selected_washdata_rooms, washdata_entry_id, washdata_sensor_entity_ids
 
 
+def area_icon_fields(area: Any) -> dict[str, str]:
+    """Include only an explicit MDI icon from an already visible HA area."""
+    icon = getattr(area, "icon", None)
+    if isinstance(icon, str) and re.fullmatch(r"mdi:[a-z0-9]+(?:-[a-z0-9]+)*", icon):
+        return {"icon": icon}
+    return {}
+
+
 def _effective_client_entity_ids(
     hass: HomeAssistant, *, include_security: bool = True
 ) -> list[str]:
